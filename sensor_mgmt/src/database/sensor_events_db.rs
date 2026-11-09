@@ -24,24 +24,11 @@ pub async fn get_sensor_event_history(
         r#"SELECT t AT TIME ZONE 'UTC' as t, sensor_id, data 
 FROM log_events 
 WHERE sensor_id = $1
-ORDER by t ASC
+ORDER by t DESC
 LIMIT $2"#,
     )
     .bind(sensor_id)
     .bind(limit)
     .fetch_all(&pool)
     .await
-}
-
-pub async fn get_general_event_history(pool: PgPool) -> anyhow::Result<Vec<LogEventRow>> {
-    let res = sqlx::query_as::<_, LogEventRow>(
-        r#"SELECT t AT TIME ZONE 'UTC' as t, sensor_id, data 
-FROM log_events 
-WHERE sensor_id is null
-ORDER by t ASC"#,
-    )
-    .fetch_all(&pool)
-    .await?;
-
-    Ok(res)
 }

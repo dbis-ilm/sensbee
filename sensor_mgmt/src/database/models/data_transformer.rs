@@ -16,5 +16,5 @@ pub struct DataTransformer {
     // TODO remove options, and version should be u
     pub created_at: NaiveDateTime,         // Timestamp of the creation
     pub version: i32,                      // An incremental counter
-    pub updated_at: Option<NaiveDateTime>, // Timestamp of the last chnage to this entry
+    pub updated_at: Option<NaiveDateTime>, // Timestamp of the last change to this entry
 }

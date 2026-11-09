@@ -41,6 +41,7 @@ A quick start guide is available. For more in depth explanations consult the tut
 * [User](references/user.md)
 * [Roles](references/roles.md)
 * [Sensors](references/sensor.md)
+* [Sensor Groups](references/sensor-groups.md)
 * [Data Transformer](references/data-transformer.md)
 * [Event System](references/event-system.md)
 * [Architecture](references/arch.md)

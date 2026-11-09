@@ -15,7 +15,7 @@ all_in_one:
   script:
     - docker compose --profile ci up -d
     # Run all tests and generates coverage
-    - docker exec ci-test sh -c "cargo tarpaulin --ignore-tests --engine Llvm --out xml"
+    - docker exec ci-test sh -c "cargo tarpaulin --ignore-tests --engine Llvm --out xml --timeout 120"
   # Code coverage related settings
   coverage: '/^\d+.\d+% coverage/'
   artifacts:

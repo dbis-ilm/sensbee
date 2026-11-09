@@ -66,7 +66,7 @@ pub async fn get_sensor_event_handler(
 }
 
 pub async fn set(sensor_id: Uuid, chain: &DataChain, db: &PgPool) -> anyhow::Result<(), AppError> {
-    let mut tx = db.begin().await.unwrap();
+    let mut tx = db.begin().await?;
 
     debug!("setting data chain of {} to {:?}", sensor_id, chain);
 
@@ -95,13 +95,13 @@ pub async fn set(sensor_id: Uuid, chain: &DataChain, db: &PgPool) -> anyhow::Res
     // TODO should be part of tx
     let _ = signal_handler_change(db).await;
 
-    let _ = tx.commit().await;
+    tx.commit().await?;
 
     Ok(())
 }
 
 pub async fn delete(sensor_id: Uuid, db: &PgPool) -> anyhow::Result<(), AppError> {
-    let mut tx = db.begin().await.unwrap();
+    let mut tx = db.begin().await?;
 
     let _res = sqlx::query("DELETE FROM sensor_data_chain WHERE sensor_id = $1")
         .bind(sensor_id)
@@ -115,7 +115,7 @@ pub async fn delete(sensor_id: Uuid, db: &PgPool) -> anyhow::Result<(), AppError
     // TODO should be part of tx
     let _ = signal_handler_change(db).await;
 
-    let _ = tx.commit().await;
+    tx.commit().await?;
 
     Ok(())
 }

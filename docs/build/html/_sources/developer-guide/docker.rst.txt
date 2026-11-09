@@ -17,8 +17,17 @@ Use the following command to start the complete compose stack:
 The compose setup exposes the PostgreSQL connection port. The ``.env`` file provides a local connection string, allowing any cargo command to use the DB connection. 
 When SensBee first connects to the database, it automatically sets up all necessary tables and runs all migrations.
 
+To start the local sensbee instance use:
+
+.. code-block:: bash
+   :caption: Inside the project root:
+
+   cargo run --bin sb_srv
+
+This command starts a local instance that connects to the previously started containers on their exposed ports on the localhost interface.
+
 .. note::
-   If you dont want to use a local instance of sensbee add ``--profile full`` to the compose commands. This will compile a sensbee instance from your local code and add it to the stack.
+   If you dont want to use a local instance of sensbee add ``--profile full`` to the compose commands. This will compile a sensbee instance from your local code and compose it into the stack.
 
 To stop and remove the containers, use:
 

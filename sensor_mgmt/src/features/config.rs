@@ -9,7 +9,7 @@ use tracing::{error, info};
 
 /* ------------------------------------------------ Constants ------------------------------------------------------------ */
 
-pub const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3f"; // Even though postgres has 6 digits by default, 3 are enough for the expected precision
+pub const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3f"; // Even though Postgres has 6 digits by default, 3 are enough for the expected precision
 
 /* ------------------------------------------------ Config ------------------------------------------------------------ */
 
@@ -47,9 +47,9 @@ pub fn inside_compose_stack() -> bool {
 // Replaces the service name with "localhost" if the server is not running inside a compose stack network.
 pub fn as_compose_service(service_name: impl Into<String>) -> String {
     if inside_compose_stack() {
-        return service_name.into();
+        service_name.into()
     } else {
-        return "localhost".to_owned();
+        "localhost".to_owned()
     }
 }
 
@@ -72,14 +72,14 @@ pub fn parse_config() -> anyhow::Result<ServerConfig> {
     let maybe_cfg_file = File::open(from_config_dir(SB_CONFIG_FILE));
     match maybe_cfg_file {
         Ok(cfg_file) => {
-            let parsed_cfg: ServerConfig = serde_yml::from_reader(cfg_file).unwrap();
+            let parsed_cfg: ServerConfig = serde_yml::from_reader(cfg_file)?;
             info!("✅ Config parsed\n{:?}", parsed_cfg);
-            return Ok(parsed_cfg);
+            Ok(parsed_cfg)
         }
         Err(err) => {
             match err.kind() {
                 std::io::ErrorKind::NotFound => {
-                    // No override was provided and currently we dont use a default config file
+                    // No override was provided, and currently we don't use a default config file
                     Ok(ServerConfig {
                         server: None,
                         auth: None,
@@ -117,7 +117,7 @@ pub struct ServerServerConfig {
     // host to be used for external callbacks
     external_host: Option<String>,
 
-    // host where we should redirect to after succesfull OIDC auth
+    // host where we should redirect to after successful OIDC auth
     external_sbmi_host: Option<String>,
 
     //
@@ -212,7 +212,7 @@ pub struct AuthConfig {
 }
 
 // Returns the name of the root user config value if it is set.
-// This is intended to be used to assign the root role to an authenticated user upon successfull authentication
+// This is intended to be used to assign the root role to an authenticated user upon successfully authentication
 pub fn root_user_email(state: &AppState) -> Option<String> {
     match &state.cfg.auth {
         Some(auth_cfg) => match &auth_cfg.root_user_email {
@@ -224,7 +224,7 @@ pub fn root_user_email(state: &AppState) -> Option<String> {
 }
 
 const CFG_AUTH_DEFAULT_VERIFIED: bool = false;
-// Used to govern wether a new User Authenticated via external IDP should be directly set as verified or not.
+// Used to govern weather a new User Authenticated via external IDP should be directly set as verified or not.
 pub fn new_users_default_verified(state: &AppState) -> bool {
     match &state.cfg.auth {
         Some(auth_cfg) => match &auth_cfg.default_verified {

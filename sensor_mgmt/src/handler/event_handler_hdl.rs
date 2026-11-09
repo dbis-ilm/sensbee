@@ -1,14 +1,12 @@
 use crate::authentication::jwt_auth;
+use crate::database::event_handler_db;
 use crate::database::models::events::EventHandler;
-use crate::database::{event_handler_db};
 use crate::handler::models::requests::CreateEventHandlerRequest;
 use crate::handler::{main_hdl, policy};
 use crate::state::AppState;
-use crate::{
-    utils::AppError,
-};
-use actix_web::{delete, get, post, web, Responder};
-use actix_web::{HttpResponse};
+use crate::utils::AppError;
+use actix_web::HttpResponse;
+use actix_web::{delete, get, post, web};
 
 /* ------------------------------------------------ Event handler -------------------------------------------------- */
 
@@ -19,7 +17,7 @@ const COMMON_TAG: &str = "Event Handler";
     path = "/api/event_handler/list",
     tag = COMMON_TAG,
     responses(
-        (status = 200, description = "Returns a list of data transformer that the requesting user has access to.", body = Vec<EventHandler>),
+        (status = 200, description = "Returns a list of all event handlers.", body = Vec<EventHandler>),
         (status = 401, description = "Returns an unauthorized error if no valid token was provided."),
     ),
     security(("JWT" = [])),
@@ -28,47 +26,39 @@ const COMMON_TAG: &str = "Event Handler";
 async fn list_event_handler_handler(
     state: web::Data<AppState>,
     jwt: jwt_auth::JwtMiddleware,
-) -> HttpResponse {
-    let user_id = jwt.user_id;
+) -> Result<HttpResponse, AppError> {
+    policy::require_login(jwt.user_id, &state).await?;
 
-    let login_id = policy::require_login(user_id, &state).await.map_or(user_id, |_| None);
-    if login_id.is_none() {
-        return AppError::unauthorized2("must be logged in".to_string()).into();
-    }
+    let res = event_handler_db::list(&state.db).await;
 
-    let res = event_handler_db::list(&state.db).await; 
-
-   main_hdl::send_result(&res)
+    main_hdl::json_result(res)
 }
 
 #[utoipa::path(
     get,
     path = "/api/event_handler/{id}/load",
-    params( ("id" = Uuid, Path, description = "The uuid of the sensor", example = json!(uuid::Uuid::new_v4().to_string()))),
+    params( ("id" = Uuid, Path, description = "The uuid of the event handler", example = json!(uuid::Uuid::new_v4().to_string()))),
     tag = COMMON_TAG,
     responses(
-        (status = 200, description= "Return the data transform script for this sensor if any is set.", body = EventHandler),
+        (status = 200, description= "Returns the event handler with the requested uuid.", body = EventHandler),
         (status = 401, description = "Returns an unauthorized error if no valid token was provided."),
+        (status = 404, description = "Returns a not found error if the event_handler does not exist."),
     ),
     security(("JWT" = [])),
 )]
 #[get("/event_handler/{id}/load")]
-async fn load_event_handler_handler(path: web::Path<uuid::Uuid>, state: web::Data<AppState>, jwt: jwt_auth::JwtMiddleware) -> HttpResponse {
-
-    let user_id = jwt.user_id;
+async fn load_event_handler_handler(
+    path: web::Path<uuid::Uuid>,
+    state: web::Data<AppState>,
+    jwt: jwt_auth::JwtMiddleware,
+) -> Result<HttpResponse, AppError> {
     let transformer_id = path.into_inner();
 
-    let login_id = policy::require_login(user_id, &state).await.map_or(user_id, |_| None);
-    if login_id.is_none() {
-        return AppError::unauthorized2("must be logged in".to_string()).into();
-    }
+    policy::require_login(jwt.user_id, &state).await?;
 
     let res = event_handler_db::load(transformer_id, &state.db.clone()).await;
-    if res.is_err() {
-        return res.err().unwrap().into();
-    }
 
-    main_hdl::send_result(&Ok(res.ok().unwrap()))
+    main_hdl::json_result(res)
 }
 
 #[utoipa::path(
@@ -83,55 +73,55 @@ async fn load_event_handler_handler(path: web::Path<uuid::Uuid>, state: web::Dat
     tag = COMMON_TAG,
     responses(
         (status = 200, description = "Returns ok if the event_handler was created."),
-        (status = 401, description= "Returns unauthorized if the request has no permissions to create an event_handler."),
+        (status = 401, description= "Returns an unauthorized error if no valid token was provided."),
         (status = 500, description= "Returns an error if the event_handler couldn't be created."),
     ),
     security(("JWT" = [])),
 )]
 #[post("/event_handler/create")]
-async fn create_event_handler_handler(body: web::Json<CreateEventHandlerRequest>, state: web::Data<AppState>, jwt: jwt_auth::JwtMiddleware) -> impl Responder {
-    
-    let user_id = jwt.user_id;
+async fn create_event_handler_handler(
+    body: web::Json<CreateEventHandlerRequest>,
+    state: web::Data<AppState>,
+    jwt: jwt_auth::JwtMiddleware,
+) -> Result<HttpResponse, AppError> {
     let req = body.into_inner();
 
     // This requires login
-    let login_id = policy::require_login(user_id, &state).await.map_or(user_id, |_| None);
-    if login_id.is_none() {
-        return AppError::unauthorized2("must be logged in").into();
-    }
+    policy::require_login(jwt.user_id, &state).await?;
 
     let res = event_handler_db::create(req, &state.db).await;
 
-    main_hdl::send_result(&res)
+    main_hdl::json_result(res)
 }
 
 #[utoipa::path(
     delete,
     path = "/api/event_handler/{id}/delete",
-    params( 
+    params(
         ("id" = Uuid, Path, description = "The uuid of the event handler that should be removed.", example = json!(uuid::Uuid::new_v4().to_string()))
     ),
     tag = COMMON_TAG,
     responses(
-        (status = 200, description = "Returns ok if the data transformation script was deleted."),
-        (status = 401, description= "Returns an unauthorized error if the request has no permissions to delete the data transformation script for the sensor."),
+        (status = 204, description = "Returns NO_CONTENT if the event_handler was deleted."),
+        (status = 401, description= "Returns an unauthorized error if no valid token was provided."),
+        (status = 404, description= "Returns a not found error if the event_handler does not exist."),
         (status = 500, description= "Returns an error if the event_handler couldn't be deleted."),
     ),
     security(("JWT" = [])),
 )]
-
 #[delete("/event_handler/{id}/delete")]
-async fn delete_event_handler_handler(path: web::Path<uuid::Uuid>, state: web::Data<AppState>, jwt: jwt_auth::JwtMiddleware) -> impl Responder {
-
-    let user_id = jwt.user_id;
+async fn delete_event_handler_handler(
+    path: web::Path<uuid::Uuid>,
+    state: web::Data<AppState>,
+    jwt: jwt_auth::JwtMiddleware,
+) -> Result<HttpResponse, AppError> {
     let event_handler_id = path.into_inner();
 
-    let login_id = policy::require_login(user_id, &state).await.map_or(user_id, |_| None);
-    if login_id.is_none() {
-        return AppError::unauthorized("must be logged in".to_string());
-    }
+    policy::require_login(jwt.user_id, &state).await?;
 
-    event_handler_db::delete(event_handler_id, &state.db).await
+    event_handler_db::delete(event_handler_id, &state.db).await?;
+
+    Ok(main_hdl::no_content())
 }
 
 /* ------------------------------------------------ Tests ------------------------------------------------------------ */
@@ -139,9 +129,10 @@ async fn delete_event_handler_handler(path: web::Path<uuid::Uuid>, state: web::D
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::{handler::models::responses::GenericUuidResponse, test_utils::tests::{
-        create_test_app, execute_request, john, login, test_invalid_auth,
-    }};
+    use crate::handler::models::responses::GenericUuidResponse;
+    use crate::test::auth::tests::login;
+    use crate::test::users::tests::JOHN;
+    use crate::test::utils::tests::{create_test_app, execute_request, test_invalid_auth};
     use actix_http::Method;
     use actix_web::http::StatusCode;
     use serde_json::{json, Value};
@@ -150,13 +141,13 @@ pub mod tests {
     use uuid::Uuid;
 
     #[sqlx::test(migrations = "../migrations", fixtures("users", "roles", "user_roles"))]
-    async fn test_list_event_handler(pool: PgPool){
+    async fn test_list_event_handler(pool: PgPool) {
         // Setup
         let (app, state) = create_test_app(pool).await;
 
         // -- list without login -- should fail
         test_invalid_auth(
-            format!("/api/event_handler/list").as_str(),
+            "/api/event_handler/list".to_string().as_str(),
             Method::GET,
             None::<Value>,
             &state,
@@ -164,12 +155,12 @@ pub mod tests {
         )
         .await;
 
-        let token = login(&john(), &state).await;
+        let token = login(&JOHN, &state).await;
 
         // -- list without any scripts existing -- should return empty
 
         let res = execute_request(
-            &format!("/api/event_handler/list"),
+            &"/api/event_handler/list".to_string(),
             Method::GET,
             None,
             None::<Value>,
@@ -178,7 +169,7 @@ pub mod tests {
             &app,
         )
         .await;
-        assert!(res == json!([]));
+        assert_eq!(res, json!([]));
 
         // -- list with existing scripts -- should return all created
         // Create some scripts
@@ -205,7 +196,7 @@ pub mod tests {
         let mut created_transformer_uuids = vec![];
         for t in transformer.clone() {
             let res = execute_request(
-                &format!("/api/event_handler/create"),
+                &"/api/event_handler/create".to_string(),
                 Method::POST,
                 None,
                 Some(t.clone()),
@@ -217,11 +208,11 @@ pub mod tests {
             let parsed_res: GenericUuidResponse = serde_json::from_value(res).unwrap();
             created_transformer_uuids.push(Uuid::from_str(&parsed_res.uuid).unwrap());
         }
-        assert!(created_transformer_uuids.len() == transformer.len());
+        assert_eq!(created_transformer_uuids.len(), transformer.len());
 
         // List them again
         let res = execute_request(
-            &format!("/api/event_handler/list"),
+            &"/api/event_handler/list".to_string(),
             Method::GET,
             None,
             None::<Value>,
@@ -230,7 +221,7 @@ pub mod tests {
             &app,
         )
         .await;
-        assert!(json!([]) != res);
+        assert_ne!(json!([]), res);
 
         // validate that the created event_handler have the correct name for theirs IDs
         let r: Vec<EventHandler> = res
@@ -247,7 +238,7 @@ pub mod tests {
     #[sqlx::test(migrations = "../migrations", fixtures("users", "roles", "user_roles"))]
     async fn test_load_event_handler(pool: PgPool) {
         let (app, state) = create_test_app(pool).await;
-        
+
         let payload = CreateEventHandlerRequest {
             name: "A script".to_string(),
             filter: "the filter".to_string(),
@@ -256,7 +247,7 @@ pub mod tests {
         };
 
         test_invalid_auth(
-            format!("/api/event_handler/create").as_str(),
+            "/api/event_handler/create".to_string().as_str(),
             Method::POST,
             Some(payload.clone()),
             &state,
@@ -264,12 +255,12 @@ pub mod tests {
         )
         .await;
 
-        let token = login(&john(), &state).await;
+        let token = login(&JOHN, &state).await;
 
         // --- Create an event_handler -- should work
 
         let res = execute_request(
-            &format!("/api/event_handler/create"),
+            &"/api/event_handler/create".to_string(),
             Method::POST,
             None,
             Some(payload.clone()),
@@ -294,10 +285,10 @@ pub mod tests {
         .await;
         let dt: EventHandler = serde_json::from_value(body).unwrap();
         // Assert that all fields are as expected
-        assert!(payload.name == dt.name);
-        assert!(payload.url == dt.url);
-        assert!(payload.filter == dt.filter);
-        assert!(payload.method == dt.method);
+        assert_eq!(payload.name, dt.name);
+        assert_eq!(payload.url, dt.url);
+        assert_eq!(payload.filter, dt.filter);
+        assert_eq!(payload.method, dt.method);
 
         // --- Retrieve an event_handler from a non-existent data_transform -- Should fail ---
 
@@ -319,13 +310,13 @@ pub mod tests {
 
         let payload = CreateEventHandlerRequest {
             name: "A handler".to_string(),
-            method:"themethod".to_string(),
+            method: "themethod".to_string(),
             url: "someurl".to_string(),
             filter: "filter".to_string(),
         };
 
         test_invalid_auth(
-            format!("/api/event_handler/create").as_str(),
+            "/api/event_handler/create".to_string().as_str(),
             Method::POST,
             Some(payload.clone()),
             &state,
@@ -335,10 +326,10 @@ pub mod tests {
 
         // --- Create data transform script as john - Should succeed ---
 
-        let token = login(&john(), &state).await;
+        let token = login(&JOHN, &state).await;
 
         let created_resp = execute_request(
-            &format!("/api/event_handler/create"),
+            &"/api/event_handler/create".to_string(),
             Method::POST,
             None,
             Some(payload.clone()),
@@ -361,27 +352,27 @@ pub mod tests {
         )
         .await;
         let load_resp: EventHandler = serde_json::from_value(res).unwrap();
-        assert!(load_resp.name == payload.name);
-        assert!(load_resp.method == payload.method);
-        assert!(load_resp.url == payload.url);
-        assert!(load_resp.filter == payload.filter);
+        assert_eq!(load_resp.name, payload.name);
+        assert_eq!(load_resp.method, payload.method);
+        assert_eq!(load_resp.url, payload.url);
+        assert_eq!(load_resp.filter, payload.filter);
     }
 
     #[sqlx::test(migrations = "../migrations", fixtures("users", "roles", "user_roles"))]
     async fn test_delete_event_handler(pool: PgPool) {
         let (app, state) = create_test_app(pool).await;
 
-        let token = login(&john(), &state).await;
+        let token = login(&JOHN, &state).await;
 
         let payload = CreateEventHandlerRequest {
             name: "A handler".to_string(),
-            method:"themethod".to_string(),
+            method: "themethod".to_string(),
             url: "someurl".to_string(),
             filter: "filter".to_string(),
         };
 
         let res = execute_request(
-            &format!("/api/event_handler/create"),
+            &"/api/event_handler/create".to_string(),
             Method::POST,
             None,
             Some(payload.clone()),
@@ -402,7 +393,7 @@ pub mod tests {
         )
         .await;
 
-        let token = login(&john(), &state).await;
+        let token = login(&JOHN, &state).await;
 
         // --- delete the data_transformer -- should work
         let _ = execute_request(

@@ -219,11 +219,11 @@ pub async fn list_available_idp(state: &AppState) -> Vec<IDP> {
         res.push(IDP::from_internal(&idp, auth_url.to_string()));
     }
 
-    return res;
+    res
 }
 
 // ##############################
-// After the OIDC has come to a result it will be examind in here.
+// After the OIDC has come to a result it will be examined in here.
 //
 pub async fn retrieve_user_info(resp: AuthResponse, app_state: &AppState) -> anyhow::Result<User> {
     // Ensure that we have a success response
@@ -315,7 +315,7 @@ pub async fn retrieve_user_info(resp: AuthResponse, app_state: &AppState) -> any
 
     // Everything seems to have worked
 
-    // If we didnt get an email address we generate a random address
+    // If we didn't get an email address we generate a random address
     let n = match claims.email().map(|email| email.as_str()) {
         Some(v) => v,
         None => {

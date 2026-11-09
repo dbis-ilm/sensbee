@@ -18,12 +18,18 @@ pub struct SensorDetailResponse {
 
 #[derive(Serialize, Deserialize, Debug, ToSchema)]
 pub struct GenericUuidResponse {
-    pub uuid: String, // NOTE This should always be a Uuid but that type cant be used for OpenAPI Doc generation
+    pub uuid: String, // NOTE This should always be an Uuid but that type cant be used for OpenAPI Doc generation
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct LoginResponse {
     pub jwt: String,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct TokenValidationResponse {
+    #[schema(schema_with = uuid_schema)]
+    pub user_id: Uuid,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]

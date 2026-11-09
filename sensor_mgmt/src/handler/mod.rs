@@ -11,3 +11,4 @@ pub mod policy;
 pub mod role_hdl;
 pub mod sensor_hdl;
 pub mod user_hdl;
+pub mod sensor_group_hdl;

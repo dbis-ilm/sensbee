@@ -13,7 +13,7 @@ pub const ROLE_SYSTEM_ROOT: Uuid = uuid!("54344b08-d833-4ac3-8928-b6c646b2c9c1")
 #[derive(Debug, Deserialize, Serialize, sqlx::FromRow, Clone, ToSchema)]
 pub struct Role {
     #[schema(schema_with = uuid_schema)]
-    pub id: uuid::Uuid,
+    pub id: Uuid,
     pub name: String,
     pub system: bool,
 }

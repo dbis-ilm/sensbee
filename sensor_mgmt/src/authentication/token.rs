@@ -53,10 +53,7 @@ pub fn generate_jwt_token(
     Ok(token_details)
 }
 
-pub fn verify_jwt_token(
-    public_key: &[u8],
-    token: &str,
-) -> Result<TokenDetails, jsonwebtoken::errors::Error> {
+pub fn verify_jwt_token(public_key: &[u8], token: &str) -> Result<TokenDetails, anyhow::Error> {
     let validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
 
     let decode_res = jsonwebtoken::decode::<TokenClaims>(
@@ -80,18 +77,18 @@ pub fn verify_jwt_token(
                 &validation,
             )?;
 
-            let token_uuid = Uuid::parse_str(decoded.claims.token_uuid.as_str()).unwrap();
+            let token_uuid = Uuid::parse_str(decoded.claims.token_uuid.as_str())?;
 
             token_cache::unregister_token(token_uuid);
         }
 
-        return Err(err);
+        return Err(err.into());
     }
 
     let decoded = decode_res?;
 
-    let user_id = Uuid::parse_str(decoded.claims.sub.as_str()).unwrap();
-    let token_uuid = Uuid::parse_str(decoded.claims.token_uuid.as_str()).unwrap();
+    let user_id = Uuid::parse_str(decoded.claims.sub.as_str())?;
+    let token_uuid = Uuid::parse_str(decoded.claims.token_uuid.as_str())?;
 
     Ok(TokenDetails {
         token: None,

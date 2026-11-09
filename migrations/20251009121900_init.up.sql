@@ -5,7 +5,7 @@
 -----
 -- Table for storing users accessing the system
 -----
-CREATE TABLE users (
+CREATE TABLE IF NOT EXISTS users (
     id uuid DEFAULT gen_random_uuid() PRIMARY KEY NOT NULL, -- user id
     name character varying(100) NOT NULL,                   -- Uuer name
     email character varying(255) UNIQUE NOT NULL,           -- email address
@@ -15,13 +15,13 @@ CREATE TABLE users (
 -----
 -- Index on email
 -----
-CREATE INDEX users_email_idx ON users(email);
+CREATE INDEX IF NOT EXISTS users_email_idx ON users(email);
 
 
 -----
 -- Table for storing metadata of a sensor
 -----
-CREATE TABLE sensor (
+CREATE TABLE IF NOT EXISTS sensor (
     id uuid DEFAULT gen_random_uuid() PRIMARY KEY, -- sensor id
     name varchar(50) UNIQUE NOT NULL,              -- sensor name
     tbl_name varchar(50) NOT NULL,                 -- name of the corresponding table
@@ -37,7 +37,7 @@ CREATE TABLE sensor (
 -----
 -- Table storing the schema of a sensor
 -----
-CREATE TABLE sensor_schema (
+CREATE TABLE IF NOT EXISTS sensor_schema (
     sensor_id uuid REFERENCES sensor(id),    -- the sensor id
     col_name varchar(50) NOT NULL,           -- name of the column
     col_type integer NOT NULL,               -- type of the column (1 = int, 2 = float, 3 = string)
@@ -50,7 +50,7 @@ CREATE TABLE sensor_schema (
 -----
 -- Table for storing all registered roles
 -----
-CREATE TABLE roles (
+CREATE TABLE IF NOT EXISTS roles (
     id uuid PRIMARY KEY,                  -- identifier of the role
     name varchar(50) UNIQUE NOT NULL,     -- the name of the role
     system boolean DEFAULT false NOT NULL -- flag to signify that this role cant be assigned or revoked by the admin, must be done by system or root
@@ -70,7 +70,7 @@ INSERT INTO roles(id, name, system)
 -----
 -- Table for storing assigments of roles to users
 -----
-CREATE TABLE user_roles (
+CREATE TABLE IF NOT EXISTS user_roles (
     user_id uuid NOT NULL REFERENCES users(id), -- the user id
     role_id uuid NOT NULL REFERENCES roles(id), -- role assigned to the user
     PRIMARY KEY(user_id, role_id)
@@ -80,7 +80,7 @@ CREATE TABLE user_roles (
 -----
 -- Table for storing permissions to access sensors via roles
 -----
-CREATE TABLE sensor_permissions (
+CREATE TABLE IF NOT EXISTS sensor_permissions (
     sensor_id uuid NOT NULL REFERENCES sensor(id), -- reference to the sensor for which these permissions are granted
     role_id uuid NOT NULL REFERENCES roles(id),    -- reference to the role that grants these permissions
     allow_info boolean DEFAULT false NOT NULL,     -- Allows the role to access resources that require at most INFO permissions
@@ -93,7 +93,7 @@ CREATE TABLE sensor_permissions (
 -----
 -- Table to store user Save OIDC sub and iss claims for OpenID authentication
 -----
-CREATE TABLE users_oidc (
+CREATE TABLE IF NOT EXISTS users_oidc (
     id uuid REFERENCES users(id),
     iss varchar NOT NULL,
     sub varchar NOT NULL,
@@ -105,7 +105,7 @@ CREATE TABLE users_oidc (
 -----
 -- Table for storing generated API Keys of a sensor
 -----
-CREATE TABLE api_keys (
+CREATE TABLE IF NOT EXISTS api_keys (
     id uuid PRIMARY KEY,                           -- identifier of the API Key
     user_id uuid NOT NULL REFERENCES users(id),    -- identifier of the user that created this key, only they may manage it
     sensor_id uuid NOT NULL REFERENCES sensor(id), -- identifier of the sensor to which this key belongs
@@ -117,7 +117,7 @@ CREATE TABLE api_keys (
 -----
 -- Table to store available data transformer
 -----
-CREATE TABLE data_transformer (
+CREATE TABLE IF NOT EXISTS data_transformer (
     id uuid PRIMARY KEY,                                                                       -- identifier for this data transformer
     name text DEFAULT 'generic_transformer'::text NOT NULL,                                    -- human readable name
     script text NOT NULL,                                                                      -- the actual script that gets executed on incoming data
@@ -131,7 +131,7 @@ CREATE TABLE data_transformer (
 -----
 -- Table to store event handler for system events
 -----
-CREATE TABLE event_handler (
+CREATE TABLE IF NOT EXISTS event_handler (
     id uuid PRIMARY KEY,   -- identifier for this event handler
     name text NOT NULL,    -- human readable name
     filter text,           -- ??
@@ -143,7 +143,7 @@ CREATE TABLE event_handler (
 -----
 -- Table to store relationships between sensors, event handler and data transformer for event handler
 -----
-CREATE TABLE sensor_data_chain_outbound (
+CREATE TABLE IF NOT EXISTS sensor_data_chain_outbound (
     sensor_id uuid NOT NULL           -- reference to the sensor to which this outbound data chain belongs
         REFERENCES sensor(id) ON UPDATE CASCADE ON DELETE CASCADE,        
     data_transformer_id uuid          -- reference to the data transformer to be used before executing a event handler
@@ -157,19 +157,18 @@ CREATE TABLE sensor_data_chain_outbound (
 -----
 -- Table to store active data transformer for a sensor
 -----
-CREATE TABLE sensor_data_chain (
-    sensor_id uuid UNIQUE NOT NULL    -- reference to the sensor to which this inbound data chain belongs
+CREATE TABLE IF NOT EXISTS sensor_data_chain (
+    sensor_id uuid UNIQUE PRIMARY KEY    -- reference to the sensor to which this inbound data chain belongs
         REFERENCES sensor(id) ON UPDATE CASCADE ON DELETE CASCADE,
     inbound_dt_id uuid NOT NULL       -- the data transformer to be used when data arrives
-        REFERENCES data_transformer(id) ON UPDATE CASCADE ON DELETE CASCADE,
-    UNIQUE(sensor_id)
+        REFERENCES data_transformer(id) ON UPDATE CASCADE ON DELETE CASCADE
 );
 
 
 -----
 -- Table to store system events
 -----
-CREATE TABLE log_events (
+CREATE TABLE IF NOT EXISTS log_events (
     t timestamp without time zone NOT NULL, -- creation time of the log event
     sensor_id uuid,                         -- OPTIONAL reference to a sensor
     data jsonb NOT NULL                     -- various meta data for this event
@@ -180,7 +179,7 @@ CREATE TABLE log_events (
 -----
 -- Overloaded functions to generically add two values of same type
 -----
-CREATE FUNCTION add_values(value1 double precision, value2 double precision) RETURNS double precision
+CREATE OR REPLACE FUNCTION add_values(value1 double precision, value2 double precision) RETURNS double precision
     LANGUAGE plpgsql
     AS $$
 BEGIN
@@ -188,7 +187,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION add_values(value1 integer, value2 integer) RETURNS integer
+CREATE OR REPLACE FUNCTION add_values(value1 integer, value2 integer) RETURNS integer
     LANGUAGE plpgsql
     AS $$
 BEGIN
@@ -196,7 +195,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION add_values(value1 text, value2 text) RETURNS text
+CREATE OR REPLACE FUNCTION add_values(value1 text, value2 text) RETURNS text
     LANGUAGE plpgsql
     AS $$
 BEGIN
@@ -207,72 +206,83 @@ $$;
 -----
 -- Function for creating a trigger implementing a count-based ring buffer
 -----
-CREATE FUNCTION create_ring_buffer_count(tbl character varying, num integer) RETURNS void
+CREATE OR REPLACE FUNCTION create_ring_buffer_count(tbl character varying, num bigint) RETURNS void
     LANGUAGE plpgsql
     AS $_$
-begin
-execute format('create or replace function check_data_storage_' || tbl || '()
-returns trigger language plpgsql as
-$$
-begin
-delete from ' || tbl || '
-where ctid IN (
-  select ctid
-  from (
-    select ctid,
-           row_number() over (order by created_at desc) as rn
-  from ' || tbl || ') sub
-  where rn > ' || num || '
-);
-return null;
-end;
-$$;');
-EXECUTE format('create or replace trigger '|| tbl || '_trigger after insert on ' || tbl || '
-            for each statement
-            execute function check_data_storage_' || tbl || '()');
-end
+BEGIN
+    EXECUTE format('create or replace function %I()
+    returns trigger language plpgsql as
+    $$
+    begin
+        delete from %I
+        where ctid IN (
+            select ctid
+            from (
+                select ctid,
+                       row_number() over (order by created_at desc) as rn
+                from %I) sub
+            where rn > %s
+        );
+        return null;
+    end;
+    $$;',
+    'check_data_storage_' || tbl, tbl, tbl, num);
+
+    EXECUTE format('create or replace trigger %I after insert on %I
+                for each statement
+                execute function %I()',
+    tbl || '_trigger', tbl, 'check_data_storage_' || tbl);
+END;
 $_$;
 
 -----
 -- Function for creating a trigger implementing a count-based ring buffer
 -----
-CREATE FUNCTION create_ring_buffer_interval(tbl character varying, interval_min double precision) RETURNS void
+CREATE OR REPLACE FUNCTION create_ring_buffer_interval(tbl character varying, interval_min double precision) RETURNS void
     LANGUAGE plpgsql
     AS $_$
-begin
-execute format('create or replace function check_data_storage_' || tbl || '()
-returns trigger language plpgsql as
-$$
-begin
-delete from ' || tbl || '
-where created_at < NOW() - INTERVAL '' ' || interval_min || ' minutes'';
-return null;
-end;
-$$;');
-EXECUTE format('create or replace trigger '|| tbl || '_trigger after insert on ' || tbl || '
-            for each statement
-            execute function check_data_storage_' || tbl || '()');
-end
+BEGIN
+    EXECUTE format('create or replace function %I()
+    returns trigger language plpgsql as
+    $$
+    begin
+        delete from %I
+        where created_at < NOW() - (''%s minutes'')::interval;
+        return null;
+    end;
+    $$;',
+    'check_data_storage_' || tbl, tbl, interval_min);
+
+    EXECUTE format('create or replace trigger %I after insert on %I
+                for each statement
+                execute function %I()',
+    tbl || '_trigger', tbl, 'check_data_storage_' || tbl);
+END;
 $_$;
 
 -----
 -- -- Incremental sensor data ingest trigger
 -----
-CREATE FUNCTION create_sensor_column_ingest_incremental(tbl character varying, col character varying) RETURNS void
+CREATE OR REPLACE FUNCTION create_sensor_column_ingest_incremental(tbl character varying, col character varying) RETURNS void
     LANGUAGE plpgsql
     AS $_$
+DECLARE
+    hash_val text := hashed_col_name(tbl, col, 8);
 BEGIN
-    EXECUTE format('create or replace function incr_sdata_ingest_' || hashed_col_name(tbl, col, 8) || '()
+    EXECUTE format('create or replace function %I()
     returns trigger language plpgsql as
     $$
     begin
-        new. ' || col || ' := add_values((select ' || col || ' from ' || tbl || ' order by created_at desc limit 1), new. ' || col || ');
+        new.%I := add_values((select %I from %I order by created_at desc limit 1), new.%I);
         return new;
     end;
-    $$;');
-    EXECUTE format('create or replace trigger _' || hashed_col_name(tbl, col, 8) || '_ingest before insert on ' || tbl || '
+    $$;', 
+    'incr_sdata_ingest_' || hash_val, col, col, tbl, col);
+
+    EXECUTE format('create or replace trigger %I before insert on %I
                 for each row
-                execute function incr_sdata_ingest_' || hashed_col_name(tbl, col, 8) || '()');
+                execute function %I()',
+    '_' || hash_val || '_ingest', tbl, 'incr_sdata_ingest_' || hash_val);
 END;
 $_$;
 
@@ -288,7 +298,7 @@ $$;
 -----
 -- Custom hashed name since function names are limited in length - [63 byte]
 -----
-CREATE FUNCTION hashed_col_name(tbl text, col text, lmt integer) RETURNS text
+CREATE OR REPLACE FUNCTION hashed_col_name(tbl text, col text, lmt integer) RETURNS text
     LANGUAGE plpgsql
     AS $$
 BEGIN
@@ -296,3 +306,14 @@ BEGIN
 END;
 $$;
 
+
+-----
+-- Function to convert a sensor_id to its table name
+-----
+CREATE OR REPLACE FUNCTION senor_id_to_table_name(sensor_id Uuid) RETURNS text
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RETURN 's_' || replace(sensor_id::text, '-', '');
+END;
+$$;

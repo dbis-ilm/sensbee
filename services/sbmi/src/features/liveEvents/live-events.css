@@ -1,0 +1,31 @@
+/* Shared by the live events panel and its details */
+
+/* Status of an event, as colour: 2xx, 4xx, 5xx */
+.sbmi-status-ok {
+  --sbmi-status: var(--bs-success);
+}
+
+.sbmi-status-rejected {
+  --sbmi-status: var(--bs-warning);
+}
+
+.sbmi-status-failed {
+  --sbmi-status: var(--bs-danger);
+}
+
+/* Operation of an event, as shape: circle for ingest, diamond for delete. Without status in the neutral colour. */
+.sbmi-event-dot {
+  display: inline-block;
+  flex: none;
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 50%;
+  background-color: var(--sbmi-status, var(--bs-secondary-color));
+}
+
+.sbmi-event-dot-delete {
+  width: 0.5625rem;
+  height: 0.5625rem;
+  border-radius: 1.5px;
+  transform: rotate(45deg);
+}

@@ -7,3 +7,4 @@ pub mod role_db;
 pub mod sensor_db;
 pub mod sensor_events_db;
 pub mod user_db;
+pub mod sensor_group_db;

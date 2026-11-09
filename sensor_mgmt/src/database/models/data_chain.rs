@@ -16,7 +16,7 @@ pub struct DataChain {
     pub outbound: Option<Vec<DataChainOutbound>>,
 }
 
-/// A single outbound chain ends in an event handler. It may have an optional data transformer that transforms the data before it is send to the event handler.
+/// A single outbound chain ends in an event handler. It may have an optional data transformer that transforms the data before it is sent to the event handler.
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema, FromRow)]
 pub struct DataChainOutbound {
     #[schema(schema_with = uuid_schema)]

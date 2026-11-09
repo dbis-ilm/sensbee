@@ -1,9 +1,9 @@
 use anyhow::Result;
 use ollama_rs::IntoUrlSealed;
-use reqwest::{Client,Response};
+use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 use std::env;
+use std::time::Duration;
 
 #[derive(Debug, Serialize)]
 struct OllamaRequest {
@@ -31,7 +31,7 @@ impl OllamaClient {
             .timeout(Duration::from_secs(30))
             .build()
             .expect("Failed to create HTTP client");
-        
+
         Self { client, base_url }
     }
 
@@ -68,8 +68,7 @@ pub struct OllamaConfig {
 impl OllamaConfig {
     pub fn from_env() -> Result<Self> {
         Ok(Self {
-            model: env::var("OLLAMA_MODEL")
-            .unwrap_or_else(|_| "gemma3:4b-it-qat".to_string()),
+            model: env::var("OLLAMA_MODEL").unwrap_or_else(|_| "gemma3:4b-it-qat".to_string()),
             ollama_url: env::var("OLLAMA_URL")
                 .unwrap_or_else(|_| "http://localhost:11434".to_string()),
             max_concurrent_requests: env::var("MAX_CONCURRENT_REQUESTS")
@@ -97,7 +96,7 @@ async fn ask(request: &str) -> Result<String> {
 }
 
 pub async fn handle_ask_cmd(cmd: &str) -> anyhow::Result<String> {
-let prompt = r#"
+    let prompt = r#"
 Ein Sensor wird mit folgender Anweisung erzeugt:
 sensor create {"columns":[{"name":"count","val_type":"INT","val_unit":"number","val_ingest":"LITERAL"},
 {"name":"temperature","val_type":"FLOAT","val_unit":"celsius","val_ingest":"LITERAL"}],
@@ -107,7 +106,7 @@ sensor create {"columns":[{"name":"count","val_type":"INT","val_unit":"number","
 Zeige eine Anweisung für folgenden Sensor:
 "#;
 
-let prompt2 = r#"
+    let prompt2 = r#"
 Gib keine Erläuterungen und zeige nur die Anweisung.
 "#;
     let res = ask(format!("{} {} {}", prompt, cmd, prompt2).as_str()).await;

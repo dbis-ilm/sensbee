@@ -1,51 +1,65 @@
-use crate::database::models::sensor::ColumnIngest;
+use crate::database::models::{
+    db_structs::SanitizedString,
+    sensor::{ColumnIngest, SensorColumn},
+};
 use anyhow::Result;
 use sqlx::PgConnection;
 
 // ------------------------------------------ Initialize -------------------------------------------
 
+/// Sets up the sensor data column ingest modes. Differentiates between single sensor and grouped sensor tables.
 pub async fn register_sensor_col_ingest(
+    tbl_name: &str,
+    col_name: SanitizedString,
+    group_mode: bool,
     ingest_mode: ColumnIngest,
-    table_name: String,
-    col_name: String,
     ex: &mut PgConnection,
 ) -> Result<()> {
     match ingest_mode {
         ColumnIngest::LITERAL => Ok(()),
-        ColumnIngest::INCREMENTAL => on_register_incremental(table_name, col_name, ex).await,
+        ColumnIngest::INCREMENTAL => on_register_incremental(tbl_name, col_name, group_mode, ex).await,
     }
 }
 
-// Currently, we do not support modification of data columns (only call this function on sensor deletion)
+// Removes the data column ingest mode (on sensor deletion or before a column edit invalidates it)
 pub async fn unregister_sensor_col_ingest(
-    ingest_mode: ColumnIngest,
-    table_name: String,
-    col_name: String,
+    tbl_name: &str,
+    col: &SensorColumn,
     ex: &mut PgConnection,
 ) -> Result<()> {
-    match ingest_mode {
+    match col.val_ingest {
         ColumnIngest::LITERAL => Ok(()),
-        ColumnIngest::INCREMENTAL => on_remove_incremental(table_name, col_name, ex).await,
+        ColumnIngest::INCREMENTAL => on_remove_incremental(tbl_name, col, ex).await,
+    }
+}
+
+pub async fn set_sensor_col_ingest_enabled(
+    tbl_name: &str,
+    col: &SensorColumn,
+    enabled: bool,
+    ex: &mut PgConnection,
+) -> Result<()> {
+    match col.val_ingest {
+        ColumnIngest::LITERAL => Ok(()),
+        ColumnIngest::INCREMENTAL => on_set_incremental_enabled(tbl_name, col, enabled, ex).await,
     }
 }
 
 // ------------------------------------------ Incremental ------------------------------------------
 
 async fn on_register_incremental(
-    table_name: String,
-    col_name: String,
+    tbl_name: &str,
+    col_name: SanitizedString,
+    group_mode: bool,
     ex: &mut PgConnection,
 ) -> Result<()> {
-    let res = sqlx::query(
-        format!(
-            "select create_sensor_column_ingest_incremental('{}', '{}');",
-            table_name, col_name
-        )
-        .as_str(),
-    )
-    .execute(&mut *ex)
-    .await
-    .map_err(|err: sqlx::Error| err.to_string());
+    let res = sqlx::query("select create_sensor_column_ingest_incremental($1, $2, $3)")
+        .bind(tbl_name)
+        .bind(col_name.0)
+        .bind(group_mode)
+        .execute(&mut *ex)
+        .await
+        .map_err(|err: sqlx::Error| err.to_string());
 
     if let Err(err) = res {
         println!("Failed to initialize IncrementalIngestMode!");
@@ -56,23 +70,57 @@ async fn on_register_incremental(
 }
 
 async fn on_remove_incremental(
-    table_name: String,
-    col_name: String,
+    tbl_name: &str,
+    col: &SensorColumn,
     ex: &mut PgConnection,
 ) -> Result<()> {
-    let res = sqlx::query(
-        format!(
-            "select remove_sensor_column_ingest_incremental('{}', '{}');",
-            table_name, col_name
-        )
-        .as_str(),
-    )
-    .execute(&mut *ex)
-    .await
-    .map_err(|err: sqlx::Error| err.to_string());
+    let res = sqlx::query("select remove_sensor_column_ingest_incremental($1, $2)")
+        .bind(tbl_name)
+        .bind(col.name.0.clone())
+        .execute(&mut *ex)
+        .await
+        .map_err(|err: sqlx::Error| err.to_string());
 
     if let Err(err) = res {
         println!("Failed to remove IncrementalIngestMode!");
+        anyhow::bail!(err)
+    }
+
+    Ok(())
+}
+
+async fn on_set_incremental_enabled(
+    tbl_name: &str,
+    col: &SensorColumn,
+    enabled: bool,
+    ex: &mut PgConnection,
+) -> Result<()> {
+    // Resolve trigger name as created by create_sensor_column_ingest_incremental
+
+    let trigger_res = sqlx::query_scalar::<_, String>("SELECT '_' || hashed_col_name($1, $2, 8) || '_ingest'")
+        .bind(tbl_name)
+        .bind(col.name.0.as_str())
+        .fetch_one(&mut *ex)
+        .await
+        .map_err(|err: sqlx::Error| err.to_string());
+
+    let trigger = match trigger_res {
+        Ok(name) => name,
+        Err(err) => {
+            println!("Failed to resolve IncrementalIngestMode trigger!");
+            anyhow::bail!(err)
+        }
+    };
+
+    let action = if enabled { "ENABLE" } else { "DISABLE" };
+
+    let res = sqlx::query(&format!(r#"ALTER TABLE "{}" {} TRIGGER "{}""#, tbl_name, action, trigger))
+        .execute(&mut *ex)
+        .await
+        .map_err(|err: sqlx::Error| err.to_string());
+
+    if let Err(err) = res {
+        println!("Failed to {} IncrementalIngestMode!", action);
         anyhow::bail!(err)
     }
 
@@ -83,76 +131,40 @@ async fn on_remove_incremental(
 
 #[cfg(test)]
 pub mod tests {
-    use std::sync::Arc;
-
-    use crate::database::data_db;
-    use crate::database::models::db_structs::DBOperation;
+    use crate::database::models::db_structs::{DBOperation, SanitizedString};
     use crate::database::models::role::ROLE_SYSTEM_GUEST;
     use crate::database::models::sensor::{ColumnIngest, ColumnType, SensorColumn};
+    use crate::database::data_db;
     use crate::features::cache;
     use crate::features::sensor_data_storage::{SensorDataStorageCfg, SensorDataStorageType};
-    use crate::handler::models::requests::{
-        CreateSensorRequest, DataLoadRequestParams, SensorDataIngestEntry, SensorPermissionRequest,
-    };
+    use crate::handler::models::requests::{CreateSensorRequest, DataLoadRequestParams, SensorDataIngestEntry, SensorPermissionRequest};
     use crate::handler::models::responses::GenericUuidResponse;
     use crate::state::AppState;
-    use crate::test_utils::tests::{
-        add_dummy_data, create_test_app, create_test_sensors, execute_request, john, login,
-    };
-    use actix_http::{Method, StatusCode};
-    use async_std::task;
+    use crate::test::auth::tests::login;
+    use crate::test::sensors::tests::TestSensorNew;
+    use crate::test::sensors::tests::TestSensors;
+    use crate::test::users::tests::JOHN;
+    use crate::test::utils::tests::sensor_variant_tests;
+    use crate::test::utils::tests::{create_test_app, execute_request};
+    use actix_http::{Method, Request, StatusCode};
+    use actix_web::body::BoxBody;
+    use actix_web::dev::{Service, ServiceResponse};
     use serde_json::{json, Value};
     use sqlx::PgPool;
+    use std::sync::Arc;
     use uuid::Uuid;
 
-    async fn add_custom_dummy_data(
-        amount: u32,
-        index_off: u32,
-        sleep_ms: u64,
-        sensor_id: Uuid,
-        state: &AppState,
-    ) -> Vec<Value> {
-        let mut payloads: Vec<Value> = Vec::new();
-
-        for i in 0..amount {
-            let index = i + index_off;
-
-            let payload = json!({
-                "col1": index,
-                "col2": 1.11 * index as f64,
-                "col3": format!("Hello{}", "o".repeat(index as usize)),
-                "col4": index,
-            });
-
-            let entry = SensorDataIngestEntry::from_json(payload.clone(), None);
-
-            let sensor = Arc::new(cache::request_sensor(sensor_id, state).await.unwrap());
-
-            data_db::add_sensor_data(sensor, &vec![entry], state.clone())
-                .await
-                .unwrap();
-
-            task::sleep(core::time::Duration::from_millis(sleep_ms)).await;
-
-            payloads.push(payload);
-        }
-
-        payloads
-    }
-
-    #[sqlx::test(
-        migrations = "../migrations",
+    sensor_variant_tests!(
+        test_literal, test_literal_grouped => body_test_literal,
         fixtures("../handler/fixtures/users.sql", "../handler/fixtures/roles.sql")
-    )]
-    async fn test_literal(pool: PgPool) {
-        let (_, state) = create_test_app(pool).await;
+    );
 
-        let test_sens = create_test_sensors(&state).await;
-        let sensor_id = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor5")
-            .unwrap()
-            .1;
+    async fn body_test_literal(
+        app: impl Service<Request, Response = ServiceResponse<BoxBody>, Error = actix_web::Error>,
+        state: AppState,
+        test_sens: TestSensors,
+    ) {
+        let sensor_id = test_sens.public.id;
 
         // Validate retrieval from db
 
@@ -161,12 +173,14 @@ pub mod tests {
         for elm in sensor.columns.iter() {
             assert_eq!(elm.val_ingest, ColumnIngest::LITERAL);
         }
-
-        add_dummy_data(10, 0, 0, sensor_id, &state).await;
+        test_sens
+            .public
+            .add_incrementing_sensor_data(10, 0, 0, false, None, &app)
+            .await;
 
         // Check if all data remains the same as ingested (literal)
 
-        let data = data_db::get_data(sensor_id, DataLoadRequestParams::default(), &state)
+        let data = data_db::get_data(sensor_id, DataLoadRequestParams::default_asc(), &state)
             .await
             .unwrap();
         let elms = data.as_array().unwrap();
@@ -176,7 +190,17 @@ pub mod tests {
             assert_eq!(
                 elm.as_object()
                     .unwrap()
-                    .get("col1")
+                    .get(
+                        test_sens
+                            .public
+                            .columns
+                            .iter()
+                            .find(|e| e.val_type == ColumnType::INT)
+                            .unwrap()
+                            .name
+                            .0
+                            .as_str()
+                    )
                     .unwrap()
                     .as_i64()
                     .unwrap(),
@@ -192,11 +216,25 @@ pub mod tests {
     async fn test_incremental(pool: PgPool) {
         let (app, state) = create_test_app(pool).await;
 
-        let token = login(&john(), &state).await;
+        test_incremental_body(app, state, false).await;
+    }
+
+    #[sqlx::test(
+        migrations = "../migrations",
+        fixtures("../handler/fixtures/users.sql", "../handler/fixtures/roles.sql")
+    )]
+    async fn test_incremental_grouped(pool: PgPool) {
+        let (app, state) = create_test_app(pool).await;
+
+        test_incremental_body(app, state, true).await;
+    }
+
+    async fn test_incremental_body(app: impl Service<Request, Response = ServiceResponse<BoxBody>, Error = actix_web::Error>,
+                              state: AppState, grouped: bool) {
+        let token = login(&JOHN, &state).await;
 
         // Create new sensor with incremental column
-
-        let sensor_created = CreateSensorRequest {
+        let sensor_create_request = CreateSensorRequest {
             name: "MyIncrementalSensor".to_string(),
             description: Some("My new sensor!".to_string()),
             position: Some((50.0, 10.0)),
@@ -206,25 +244,25 @@ pub mod tests {
             }],
             columns: vec![
                 SensorColumn {
-                    name: "col1".to_string(),
+                    name: SanitizedString("col1".to_string()),
                     val_type: ColumnType::INT,
                     val_unit: "unit_1".to_string(),
                     val_ingest: ColumnIngest::INCREMENTAL,
                 },
                 SensorColumn {
-                    name: "col2".to_string(),
+                    name: SanitizedString("col2".to_string()),
                     val_type: ColumnType::FLOAT,
                     val_unit: "unit_2".to_string(),
                     val_ingest: ColumnIngest::INCREMENTAL,
                 },
                 SensorColumn {
-                    name: "col3".to_string(),
+                    name: SanitizedString("col3".to_string()),
                     val_type: ColumnType::STRING,
                     val_unit: "unit_3".to_string(),
                     val_ingest: ColumnIngest::INCREMENTAL,
                 },
                 SensorColumn {
-                    name: "col4".to_string(),
+                    name: SanitizedString("col4".to_string()),
                     val_type: ColumnType::INT,
                     val_unit: "unit_4".to_string(),
                     val_ingest: ColumnIngest::LITERAL,
@@ -240,7 +278,7 @@ pub mod tests {
             "/api/sensors/create",
             Method::POST,
             None,
-            Some(sensor_created),
+            Some(sensor_create_request.clone()),
             Some(token.clone()),
             StatusCode::OK,
             &app,
@@ -248,11 +286,20 @@ pub mod tests {
         .await;
 
         let resp: GenericUuidResponse = serde_json::from_value(body).unwrap();
-        let sensor_id = Uuid::parse_str(&resp.uuid).unwrap();
+
+        let specific_test_sensor = TestSensorNew::from_create_req(None, Uuid::parse_str(&resp.uuid).unwrap(), sensor_create_request);
+
+        // If in group mode create respective group for this sensor
+
+        if grouped {
+            specific_test_sensor.create_and_add_to_matching_group(&state).await;
+        }
 
         // Validate retrieval from db
 
-        let sensor = cache::request_sensor(sensor_id, &state).await.unwrap();
+        let sensor = cache::request_sensor(specific_test_sensor.id, &state)
+            .await
+            .unwrap();
 
         for (index, elm) in sensor.columns.iter().enumerate() {
             if index != 3 {
@@ -264,13 +311,19 @@ pub mod tests {
 
         // Ingest data into sensor
 
-        let payloads = add_custom_dummy_data(6, 0, 10, sensor_id, &state).await;
+        let payloads = specific_test_sensor
+            .add_incrementing_sensor_data(6, 0, 0, false, None, &app)
+            .await;
 
         // Check if all data is incremented correctly
 
-        let data = data_db::get_data(sensor_id, DataLoadRequestParams::default(), &state)
-            .await
-            .unwrap();
+        let data = data_db::get_data(
+            specific_test_sensor.id,
+            DataLoadRequestParams::default_asc(),
+            &state,
+        )
+        .await
+        .unwrap();
         let elms = data.as_array().unwrap();
 
         assert_eq!(elms.len(), 6);
@@ -338,15 +391,23 @@ pub mod tests {
             None,
         );
 
-        let sensor = Arc::new(cache::request_sensor(sensor_id, &state).await.unwrap());
+        let sensor = Arc::new(
+            cache::request_sensor(specific_test_sensor.id, &state)
+                .await
+                .unwrap(),
+        );
 
         data_db::add_sensor_data(sensor, &vec![entry], state.clone())
             .await
             .unwrap();
 
-        let data = data_db::get_data(sensor_id, DataLoadRequestParams::default(), &state.clone())
-            .await
-            .unwrap();
+        let data = data_db::get_data(
+            specific_test_sensor.id,
+            DataLoadRequestParams::default_asc(),
+            &state.clone(),
+        )
+        .await
+        .unwrap();
         let elms = data.as_array().unwrap();
 
         assert_eq!(elms.len(), 7);
@@ -406,12 +467,12 @@ pub mod tests {
         // Remove sensor and check if function gets deleted correctly
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/delete", sensor_id),
+            &format!("/api/sensors/{}/delete", specific_test_sensor.id),
             Method::DELETE,
             None,
             None::<Value>,
             Some(token.clone()),
-            StatusCode::OK,
+            StatusCode::NO_CONTENT,
             &app,
         )
         .await;

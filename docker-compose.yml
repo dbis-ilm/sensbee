@@ -53,14 +53,16 @@ services:
       - .env
 
   # The admin interface for SensBee
-  sb-service-SBMI:
-    image: nginx:alpine
+  sb-service-sbmi:
     container_name: sbmi
+    build:
+      context: ./services/sbmi
     ports:
-      - "8082:80" # Should use 443 when used in prod
+      - "8082:80"
     volumes:
-      - ./services/sbmi/static/:/usr/share/nginx/html/:ro
-      - ./services/sbmi/nginx/nginx-no-cache.conf:/etc/nginx/nginx.conf:ro
+      # Backend URL and map settings, replaces the config.json from the build
+      - ./services/sbmi/public/config.json:/usr/share/nginx/html/config.json:ro
+    restart: unless-stopped
 
   # MQTT broker
   sb-service-mosquitto:

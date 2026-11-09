@@ -1,0 +1,11 @@
+/* Small helper classes used across sections */
+
+/* Has an explaining tooltip */
+.sbmi-help {
+  cursor: help;
+}
+
+/* Keeps the line breaks of multi-line text (e.g. descriptions) */
+.sbmi-pre-line {
+  white-space: pre-line;
+}

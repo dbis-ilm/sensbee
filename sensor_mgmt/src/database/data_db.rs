@@ -1,39 +1,44 @@
-use std::sync::Arc;
-
 use crate::database::models::db_structs::DBOrdering;
-use crate::database::models::sensor::{ColumnType, FullSensorInfo, SensorColumn};
+use crate::database::models::db_structs::SanitizedString;
+use crate::database::models::sensor::{ColumnType, FullSensorInfo, SensorColumn, GROUPED_TIME_COL_NAME, TIME_COL_NAME};
 use crate::features::cache;
 use crate::features::config::TIMESTAMP_FORMAT;
 use crate::handler::models::requests::{
     DataLoadRequestParams, SensorDataDeletionParams, SensorDataIngestEntry,
 };
 use crate::state::AppState;
+use crate::utils::AppError;
 use serde_json::{Map, Value};
+use sqlx::postgres::PgArguments;
+use sqlx::query::Query;
 use sqlx::{Execute, Postgres, QueryBuilder, Row};
+use std::sync::Arc;
+use crate::database::models::sensor_group::GROUP_SENSOR_COL_NAME;
+/* -------------------------------------------- Delete --------------------------------------------- */
 
-pub const TIME_COL_NAME: &str = "created_at";
-pub const GROUPED_TIME_COL_NAME: &str = "grouped_time";
-
-/// Deletes entries from the sensor data table in the specified time range.
+/// Deletes entries from the sensor data table in the specified time range. Also works for sensors
+/// that are grouped. In this case, data is deleted from the shared group table.
 pub async fn delete_sensor_data(
     sensor_id: uuid::Uuid,
     data: SensorDataDeletionParams,
     state: &AppState,
 ) -> anyhow::Result<()> {
-    let sensor = cache::request_sensor(sensor_id, &state).await;
+    let sensor = cache::request_sensor(sensor_id, &state)
+        .await
+        .ok_or_else(|| AppError::not_found(format!("No sensor with id {}!", sensor_id)))?;
 
-    if sensor.is_none() {
-        anyhow::bail!("Sensor with id {} not found!", sensor_id);
-    }
-
-    let sensor = sensor.unwrap();
+    let table_name = get_sensor_data_table_name(&sensor, state).await?;
 
     let mut query_builder: QueryBuilder<Postgres> =
-        QueryBuilder::new(format!("DELETE FROM {}", sensor.tbl_name));
+        QueryBuilder::new(format!("DELETE FROM \"{}\"", table_name));
 
-    query_builder.push(create_timestamp_range_predicate(data.from, data.to, 
-                                                        data.from_inclusive.unwrap_or(true),
-                                                        data.to_inclusive.unwrap_or(true)));
+    query_builder.push(create_filter_predicate(
+        sensor.group_id.map(|_| sensor.id),
+        data.from,
+        data.to,
+        data.from_inclusive.unwrap_or(true),
+        data.to_inclusive.unwrap_or(true),
+    ));
 
     let query = query_builder.build();
 
@@ -43,33 +48,32 @@ pub async fn delete_sensor_data(
         .map_err(|err: sqlx::Error| err.to_string());
 
     if query_result.is_err() {
-        println!("{:?}", query_result.unwrap_err());
+        log::error!("{:?}", query_result.unwrap_err());
         anyhow::bail!("Couldn't delete sensor data in specified range!");
     }
 
     Ok(())
 }
 
-/// Fetches data specified by the given predicates in SensorDataRequest.
+/* ------------------------------------------- Retrieve -------------------------------------------- */
+
+/// Fetches data specified by the given predicates in SensorDataRequest. Automatically chooses the
+/// correct data table depending on if the sensor is in a group or not.
 pub async fn get_data(
     sensor_id: uuid::Uuid,
     request: DataLoadRequestParams,
     state: &AppState,
 ) -> anyhow::Result<Value> {
-    let sensor = cache::request_sensor(sensor_id, &state).await;
-
-    if sensor.is_none() {
-        anyhow::bail!("Sensor with id {} not found!", sensor_id);
-    }
-
-    let sensor = sensor.unwrap();
+    let sensor = cache::request_sensor(sensor_id, &state)
+        .await
+        .ok_or_else(|| AppError::not_found(format!("No sensor with id {}!", sensor_id)))?;
 
     // --- Create Select Section ---
 
     let mut query_builder: QueryBuilder<Postgres> = QueryBuilder::new("SELECT ");
-    let mut separated = query_builder.separated(", ");
+    let mut query_builder_separated = query_builder.separated(", ");
 
-    let mut requested_cols: Vec<SensorColumn> = Vec::new();
+    let mut vec_erequested_cols: Vec<SensorColumn> = Vec::new();
 
     match &request.cols {
         Some(cols) => {
@@ -79,7 +83,7 @@ pub async fn get_data(
             let mut non_agg_cols = 0;
 
             for col in cols.iter() {
-                if col.name == TIME_COL_NAME {
+                if col.name.0 == TIME_COL_NAME {
                     // Skip for now, added later
                     continue;
                 }
@@ -87,7 +91,7 @@ pub async fn get_data(
                 let sensor_col = sensor.columns.iter().find(|c| c.name == col.name);
 
                 if sensor_col.is_none() {
-                    anyhow::bail!("Data column {} does not exist!", col.name);
+                    return Err(AppError::bad_request(format!("Data column {} does not exist!", col.name)).into());
                 }
 
                 match &col.aggregation {
@@ -95,117 +99,131 @@ pub async fn get_data(
                         let mut res_sens_col = sensor_col.unwrap().clone();
                         let target_type = aggregation.get_result_type(res_sens_col.val_type);
 
-                        if target_type == ColumnType::UNKNOWN {
-                            anyhow::bail!(
+                        if target_type.is_none() {
+                            return Err(AppError::bad_request(format!(
                                 "Aggregation {} on column {} with type {:?} not allowed",
                                 aggregation,
                                 col.name,
                                 res_sens_col.val_type
-                            );
+                            ))
+                            .into());
                         }
 
-                        res_sens_col.val_type = target_type;
+                        res_sens_col.val_type = target_type.unwrap();
 
                         // Ensure correct type handling since aggregations return huge data types
                         let type_cast = format!("::{}", res_sens_col.val_type.to_sql_type());
 
                         agg_cols += 1;
-                        separated.push(format!(
-                            "{}({}){} as {}",
+                        query_builder_separated.push(format!(
+                            "{}(\"{}\"){} as \"{}\"",
                             aggregation.as_db_op(),
                             col.name,
                             type_cast,
                             col.name
                         ));
 
-                        requested_cols.push(res_sens_col);
+                        vec_erequested_cols.push(res_sens_col);
                     }
                     None => {
                         non_agg_cols += 1;
-                        separated.push(col.name.clone());
-                        requested_cols.push(sensor_col.unwrap().to_owned());
+                        query_builder_separated.push(format!("\"{}\"", col.name));
+                        vec_erequested_cols.push(sensor_col.unwrap().clone());
                     }
                 };
             }
 
             if agg_cols > 0 && request.time_grouping.is_none() {
-                anyhow::bail!("Time grouping is missing for aggregated data retrieval!");
+                return Err(AppError::bad_request("Time grouping is missing for aggregated data retrieval!").into());
             }
 
             if request.time_grouping.is_some() && agg_cols == 0 {
-                anyhow::bail!(
-                    "Time grouping was specified but no aggregated data columns where provided!"
-                );
+                return Err(AppError::bad_request(
+                    "Time grouping was specified but no aggregated data columns where provided!",
+                )
+                .into());
             }
 
             if agg_cols > 0 && non_agg_cols > 0 {
-                anyhow::bail!(
-                    "Can't combine aggregated data columns with non aggregated data columns!"
-                );
+                return Err(AppError::bad_request(
+                    "Can't combine aggregated data columns with non aggregated data columns!",
+                )
+                .into());
             }
 
             if let Some(time_grouping) = &request.time_grouping {
                 // Modulo-like operation to create time buckets based on grouping interval
-                separated.push(format!(
-                    "to_timestamp(floor(extract(epoch FROM {}) / {}) * {})::timestamp AS {}",
+                query_builder_separated.push(format!(
+                    "to_timestamp(floor(extract(epoch FROM \"{}\") / {}) * {})::timestamp AS \"{}\"",
                     TIME_COL_NAME, time_grouping, time_grouping, GROUPED_TIME_COL_NAME
                 ));
             } else {
-                separated.push(TIME_COL_NAME);
+                query_builder_separated.push(format!("\"{}\"", TIME_COL_NAME));
             }
         }
         None => {
             if request.time_grouping.is_some() {
-                anyhow::bail!(
-                    "Time grouping was specified but no aggregated data columns where provided!"
-                );
+                return Err(AppError::bad_request(
+                    "Time grouping was specified but no aggregated data columns where provided!",
+                )
+                .into());
             }
 
             // Default, include all data columns + time column
-            separated.push(TIME_COL_NAME);
+            query_builder_separated.push(format!("\"{}\"", TIME_COL_NAME));
 
             for column in sensor.columns.as_slice() {
-                separated.push(column.name.clone());
+                query_builder_separated.push(format!("\"{}\"", column.name.clone()));
 
-                requested_cols.push(column.to_owned());
+                vec_erequested_cols.push(column.to_owned());
             }
         }
     }
 
-    if requested_cols.len() == 0 {
-        anyhow::bail!("No data columns specified to retrieve!");
+    if vec_erequested_cols.len() == 0 {
+        return Err(AppError::bad_request("No data columns specified to retrieve!").into());
     }
 
     // --- Create From Section ---
 
-    query_builder.push(" FROM ");
-    query_builder.push(sensor.tbl_name.clone());
+    let table_name = get_sensor_data_table_name(&sensor, state).await?;
+
+    query_builder.push(format!(" FROM \"{}\"", table_name));
 
     // --- Handle predicates based on the request ---
 
-    query_builder.push(create_timestamp_range_predicate(request.from, request.to, 
-                                                        request.from_inclusive.unwrap_or(true), 
-                                                        request.to_inclusive.unwrap_or(true)));
+    query_builder.push(create_filter_predicate(
+        sensor.group_id.map(|_| sensor.id),
+        request.from,
+        request.to,
+        request.from_inclusive.unwrap_or(true),
+        request.to_inclusive.unwrap_or(true),
+    ));
 
     // --- Handle grouping ---
 
     if request.time_grouping.is_some() {
-        query_builder.push(format!(" GROUP BY {}", GROUPED_TIME_COL_NAME));
+        query_builder.push(format!(" GROUP BY \"{}\"", GROUPED_TIME_COL_NAME));
     }
 
     // --- Handle ordering and limit ---
+    // If ordering is not set, we enforce it to a deterministic DESC ordering
 
-    if request.ordering.is_some() {
-        let mut order_col = request.order_col.unwrap_or(TIME_COL_NAME.to_string());
+    {
+        let mut order_col = request
+            .order_col
+            .unwrap_or(SanitizedString(TIME_COL_NAME.to_string()));
 
         // For aggregated queries with use the aggregated time col
-        if request.time_grouping.is_some() && order_col == TIME_COL_NAME {
-            order_col = GROUPED_TIME_COL_NAME.to_string();
+        if request.time_grouping.is_some()
+            && order_col == SanitizedString(TIME_COL_NAME.to_string())
+        {
+            order_col = SanitizedString(GROUPED_TIME_COL_NAME.to_string());
         }
 
-        match request.ordering.unwrap() {
-            DBOrdering::ASC => query_builder.push(format!(" ORDER BY {} ASC", order_col)),
-            DBOrdering::DESC => query_builder.push(format!(" ORDER BY {} DESC", order_col)),
+        match request.ordering.unwrap_or(DBOrdering::DESC) {
+            DBOrdering::ASC => query_builder.push(format!(" ORDER BY \"{}\" ASC", order_col)),
+            DBOrdering::DESC => query_builder.push(format!(" ORDER BY \"{}\" DESC", order_col)),
             DBOrdering::DEFAULT => query_builder.push(""),
         };
     }
@@ -216,7 +234,7 @@ pub async fn get_data(
 
     // --- Build and execute query ---
 
-    let query = query_builder.build();
+    let query = build_uncached_query(&mut query_builder);
 
     let sql = query.sql();
     log::debug!("query: {}", sql);
@@ -235,7 +253,7 @@ pub async fn get_data(
 
     let query_result = query_result.unwrap();
 
-    let mut array = Vec::<serde_json::Value>::new();
+    let mut array = Vec::<Value>::new();
     for row in query_result {
         let mut map = Map::new();
 
@@ -255,46 +273,45 @@ pub async fn get_data(
 
         // Extracts values for each requested column, inserting None if columns contains NULL or value is not parsable
 
-        for col in requested_cols.as_slice() {
-            let col_name = col.name.to_lowercase();
+        for col in vec_erequested_cols.as_slice() {
+            let col_name = col.name.clone();
 
             match &col.val_type {
-                ColumnType::INT => match row.try_get::<Option<i32>, _>(col_name.as_str()) {
+                ColumnType::INT => match row.try_get::<Option<i32>, _>(col_name.0.as_str()) {
                     Ok(val) => {
-                        map.insert(col_name.clone(), serde_json::json!(val));
+                        map.insert(col_name.0.clone(), serde_json::json!(val));
                     }
                     Err(err) => {
                         eprintln!(
-                            "Error retrieving INT value for column '{}': {}",
+                            "Failed to retrieve INT value for column '{}'. Error: '{}'",
                             col_name, err
                         );
                     }
                 },
 
-                ColumnType::FLOAT => match row.try_get::<Option<f64>, _>(col_name.as_str()) {
+                ColumnType::FLOAT => match row.try_get::<Option<f64>, _>(col_name.0.as_str()) {
                     Ok(val) => {
-                        map.insert(col_name.clone(), serde_json::json!(val));
+                        map.insert(col_name.0.clone(), serde_json::json!(val));
                     }
                     Err(err) => {
                         eprintln!(
-                            "Error retrieving FLOAT value for column '{}': {}",
+                            "Failed to retrieve INT value for column '{}'. Error: '{}'",
                             col_name, err
                         );
                     }
                 },
 
-                ColumnType::STRING => match row.try_get::<Option<String>, _>(col_name.as_str()) {
+                ColumnType::STRING => match row.try_get::<Option<String>, _>(col_name.0.as_str()) {
                     Ok(val) => {
-                        map.insert(col_name.clone(), serde_json::json!(val));
+                        map.insert(col_name.0.clone(), serde_json::json!(val));
                     }
                     Err(err) => {
                         eprintln!(
-                            "Error retrieving STRING value for column '{}': {}",
+                            "Failed to retrieve INT value for column '{}'. Error: '{}'",
                             col_name, err
                         );
                     }
                 },
-                _ => {}
             }
         }
 
@@ -304,19 +321,47 @@ pub async fn get_data(
     Ok(serde_json::json!(array))
 }
 
-fn create_timestamp_range_predicate(
+/// Returns the correct table name storing the sensor data.
+/// For single sensor -> separate sensor table, For grouped sensors -> Shared group table
+async fn get_sensor_data_table_name(sensor: &FullSensorInfo, state: &AppState) -> anyhow::Result<String>{
+    if let Some(group_id) = sensor.group_id {
+        Ok(cache::request_group(group_id, state)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("No group {} for sensor {} found!", group_id, sensor.id))?
+            .get_table_name())
+    } else {
+        Ok(sensor.get_table_name())
+    }
+}
+
+/// Builds a query on a sensor data table, which is not cached as prepared statement:
+/// A data column change keeps the SQL identical, so cached statements would fail with
+/// "cached plan must not change result type" or bind values with outdated parameter types.
+/// Cached statements would rarely be reused anyway, since the SQL of data queries is highly dynamic
+/// (requested columns, filters, limit, number of entries, timestamps).
+fn build_uncached_query<'q, 'args>(query_builder: &'q mut QueryBuilder<'args, Postgres>) -> Query<'q, Postgres, PgArguments> {
+    query_builder.build().persistent(false)
+}
+
+fn create_filter_predicate(
+    grouped_sensor_id: Option<uuid::Uuid>, // If sensor is in a shared group table, we need sensor identifier
     from: Option<chrono::NaiveDateTime>,
     to: Option<chrono::NaiveDateTime>,
     from_inclusive: bool,
     to_inclusive: bool,
 ) -> String {
-    let mut query_builder: QueryBuilder<Postgres> = QueryBuilder::new("");
+    // Collect predicates
 
     let mut predicates: Vec<String> = Vec::new();
 
+    if grouped_sensor_id.is_some() {
+        predicates.push(format!("{} = '{}'", GROUP_SENSOR_COL_NAME, grouped_sensor_id.unwrap()));
+    }
+
     if from.is_some() {
         predicates.push(format!(
-            "created_at {} {}",
+            "{} {} {}",
+            TIME_COL_NAME,
             if from_inclusive { ">=" } else { ">" },
             from.unwrap()
                 .format(&format!("'{}'", TIMESTAMP_FORMAT).to_string())
@@ -325,12 +370,17 @@ fn create_timestamp_range_predicate(
 
     if to.is_some() {
         predicates.push(format!(
-            "created_at {} {}",
+            "{} {} {}",
+            TIME_COL_NAME,
             if to_inclusive { "<=" } else { "<" },
             to.unwrap()
                 .format(&format!("'{}'", TIMESTAMP_FORMAT).to_string())
         ));
     }
+
+    // Build query string
+
+    let mut query_builder: QueryBuilder<Postgres> = QueryBuilder::new("");
 
     if !predicates.is_empty() {
         query_builder.push(" WHERE ");
@@ -347,30 +397,37 @@ fn create_timestamp_range_predicate(
     query_builder.into_sql()
 }
 
-/// Add sensor measurement data given as JSON data to the sensor data table.
-/// The sensor is identified by the 'sensor_id' field, the columns and their values
-/// are also given as fields the JSON object, e.g. "column1": value.
-///
-/// Insert the sensor data given by the JSON object to the given table.
+/* -------------------------------------------- Ingest --------------------------------------------- */
+
+/// Add sensor measurement data given as JSON data to the sensor data table. If sensor is grouped,
+/// the data is added to the shared group table instead.
 /// If any of the entries to insert does not contain any valid values, the whole request will be rejected.
 pub async fn add_sensor_data(
     sensor: Arc<FullSensorInfo>,
     data: &Vec<SensorDataIngestEntry>,
     state: AppState,
 ) -> anyhow::Result<()> {
-    // INSERT INTO sensor.tbl_name () VALUES ()
-    let mut query_builder: QueryBuilder<Postgres> = QueryBuilder::new("INSERT INTO ");
-    query_builder.push(sensor.tbl_name.clone() + " (");
+    let table_name = get_sensor_data_table_name(&sensor, &state).await?;
+
+    let mut query_builder: QueryBuilder<Postgres> =
+        QueryBuilder::new(format!("INSERT INTO \"{}\" (", table_name));
 
     // Push all columns of the sensor to query
     let mut cols_sep = query_builder.separated(", ");
 
     for col in sensor.columns.iter() {
-        cols_sep.push(&col.name);
+        cols_sep.push(format!("\"{}\"", &col.name));
+    }
+
+    // If in group mode, use sensor identifier as additional column
+
+    if sensor.group_id.is_some() {
+        cols_sep.push(GROUP_SENSOR_COL_NAME);
     }
 
     // If data provides explicit timestamp, otherwise auto-generated by the db
-    cols_sep.push("created_at".to_string());
+
+    cols_sep.push(TIME_COL_NAME.to_string());
 
     cols_sep.push_unseparated(") VALUES");
 
@@ -389,6 +446,8 @@ pub async fn add_sensor_data(
 
         vals_sep.push_unseparated(" (");
 
+        // Insert column data values
+
         for col in sensor.columns.iter() {
             let prov_col_val = &entry.data.get(&col.name);
 
@@ -406,7 +465,6 @@ pub async fn add_sensor_data(
                     ColumnType::STRING => {
                         vals_sep.push_bind(prov_col_val.unwrap().as_str());
                     }
-                    _ => {}
                 }
             } else {
                 match &col.val_type {
@@ -419,9 +477,14 @@ pub async fn add_sensor_data(
                     ColumnType::STRING => {
                         vals_sep.push_bind(None::<String>);
                     }
-                    _ => {}
                 }
             }
+        }
+
+        // Insert sensor identifier if in group mode
+
+        if sensor.group_id.is_some() { // Grouped -> use sensor identifier
+            vals_sep.push_bind(sensor.id);
         }
 
         // Insert created_at timestamp if provided in data - otherwise DEFAULT
@@ -436,16 +499,17 @@ pub async fn add_sensor_data(
         vals_sep.push_unseparated(")");
 
         if valid_cols == 0 {
-            anyhow::bail!(
+            return Err(AppError::bad_request(format!(
                 "No valid columns to insert data into the sensor {}!",
                 sensor.id
-            );
+            ))
+            .into());
         }
     }
 
     // Execute query
 
-    let query = query_builder.build();
+    let query = build_uncached_query(&mut query_builder);
 
     let mut tx = state.db.begin().await?;
 
@@ -458,7 +522,7 @@ pub async fn add_sensor_data(
         anyhow::bail!(err)
     }
 
-    let _ = tx.commit().await;
+    tx.commit().await?;
 
     Ok(())
 }

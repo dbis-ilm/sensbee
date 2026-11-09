@@ -74,8 +74,10 @@ pub async fn event_handler_listener(
                                     event.channel = LOG_EVENTS_HANDLER_CHANGED_CHANNEL,
                                     otel.kind = "CONSUMER",
                                 );
-                                span.set_parent(parent_otel_ctx);
-                                let _guard = span.enter();
+                                let _guard;
+                                if span.set_parent(parent_otel_ctx).is_ok() {
+                                    _guard = span.enter();
+                                }
 
                                 // handle the event
                                 info!("handle_handler_change_event: {:?}.", event);
@@ -167,8 +169,10 @@ async fn general_events_listener_test(
                         "reload_handler_config_event",
                         otel.kind = "CONSUMER",
                     );
-                    span.set_parent(parent_otel_ctx);
-                    let _guard = span.enter();
+                    let _guard;
+                    if span.set_parent(parent_otel_ctx).is_ok() {
+                        _guard = span.enter();
+                    }
 
                     // handle the event
                     info!("recieved config reload message. Restarting...");
@@ -192,8 +196,10 @@ async fn spawn_handler(
         channel = %handler.0,
         otel.kind = "CONSUMER",
     );
-    span.set_parent(parent_otel_ctx);
-    let _guard = span.enter();
+    let _guard;
+    if span.set_parent(parent_otel_ctx).is_ok() {
+        _guard = span.enter();
+    }
 
     // Get all handler
     for t in handler.1 {

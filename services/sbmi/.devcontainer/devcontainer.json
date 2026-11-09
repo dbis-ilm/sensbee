@@ -1,0 +1,43 @@
+{
+  "name": "SBMI",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:1-22-bookworm",
+
+  // Readable container name
+  "runArgs": ["--name", "sbmi-devcontainer"],
+
+  // Mount the whole repository so git (.git lives at the repo root) works inside the container,
+  // but open only services/sbmi as the workspace.
+  "workspaceMount": "source=${localWorkspaceFolder}/../..,target=/workspaces/SensBee,type=bind",
+  "workspaceFolder": "/workspaces/SensBee/services/sbmi",
+
+  // node_modules lives in a named volume instead of the bind mount: much faster installs/resolution
+  "mounts": [
+    "source=sbmi-node_modules,target=/workspaces/SensBee/services/sbmi/node_modules,type=volume"
+  ],
+
+  "containerEnv": {
+    // Listen on all interfaces so port forwarding works in every IDE
+    "VITE_DEV_HOST": "0.0.0.0",
+    // Bind mounts from a Windows drive do not deliver inotify events, so Vite has to poll.
+    "VITE_USE_POLLING": "true"
+  },
+
+  "forwardPorts": [5173],
+  "portsAttributes": {
+    "5173": { "label": "Vite dev server", "onAutoForward": "notify" }
+  },
+
+  // Volumes are created root-owned; hand node_modules to the node user before installing
+  "postCreateCommand": "sudo chown node:node node_modules && npm ci",
+
+  "remoteUser": "node",
+
+  "customizations": {
+    "vscode": {
+      "extensions": ["Vue.volar"]
+    },
+    "jetbrains": {
+      "backend": "WebStorm"
+    }
+  }
+}

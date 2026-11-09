@@ -218,10 +218,10 @@ struct KeyPair {
 fn split_topic(t: String) -> Result<KeyPair, AppError> {
     let p: Vec<&str> = t.split(TOPIC_PREFIX).collect();
     if p.len() != 2 {
-        return AppError::internal(format!(
+        return Err(AppError::internal(format!(
             "len of splitting topic '{}' by '{}' is not 2",
             t, TOPIC_PREFIX
-        ));
+        )));
     }
 
     let e: Vec<&str> = p[1].split("/").collect();
@@ -229,10 +229,10 @@ fn split_topic(t: String) -> Result<KeyPair, AppError> {
         1 => {
             let sensor_id = Uuid::parse_str(&e[0]);
             if sensor_id.is_err() {
-                return AppError::internal(format!(
+                return Err(AppError::internal(format!(
                     "failed to parse '{}' as uuid: {:?}",
                     &e[0], sensor_id
-                ));
+                )));
             }
             Ok(KeyPair {
                 sensor_id: sensor_id.unwrap(),
@@ -242,10 +242,10 @@ fn split_topic(t: String) -> Result<KeyPair, AppError> {
         _ => {
             let sensor_id = Uuid::parse_str(&e[0]);
             if sensor_id.is_err() {
-                return AppError::internal(format!(
+                return Err(AppError::internal(format!(
                     "failed to parse '{}' as uuid: {:?}",
                     &e[0], sensor_id
-                ));
+                )));
             }
             let key_len = e[1].len();
             let maybe_api_key: Option<Uuid> = match key_len {
@@ -253,10 +253,10 @@ fn split_topic(t: String) -> Result<KeyPair, AppError> {
                 _ => {
                     let api_key = Uuid::parse_str(&e[1][..36]);
                     if api_key.is_err() {
-                        return AppError::internal(format!(
+                        return Err(AppError::internal(format!(
                             "failed to parse '{}' as uuid: {:?}",
                             &e[1], api_key
-                        ));
+                        )));
                     }
                     Some(api_key.unwrap())
                 }
@@ -358,7 +358,7 @@ async fn start_mqtt_subscriber(
                 )
                 .await;
                 if let Err(err) = db_res {
-                    if err.status_code() == StatusCode::UNAUTHORIZED {
+                    if matches!(err.status_code(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                         stats.incr_sensor_err_ingest_auth(keys.sensor_id);
                     } else {
                         stats.incr_sensor_err_ingest(keys.sensor_id);
@@ -421,7 +421,7 @@ async fn start_mqtt_subscriber(
                 reconnect_delay = reconnect_delay * 2;
                 if reconnect_delay > 30 {
                     // Something might be broken so reestablish the connection?
-                    return AppError::internal("connection seems broken".to_owned());
+                    return Err(AppError::internal("connection seems broken"));
                 }
 
                 stats.set_connected(false);
@@ -463,23 +463,23 @@ fn log_event(
 
 #[cfg(test)]
 pub mod tests {
-    use actix_http::StatusCode;
-    use log::debug;
-    use rumqttc::{AsyncClient, QoS};
-    use serde::Serialize;
-    use serde_json::json;
-    use sqlx::PgPool;
-    use std::str::FromStr;
-    use std::time::{Duration, Instant};
-    use uuid::Uuid;
-
     use crate::database::models::db_structs::DBOperation;
     use crate::handler::data_ingest::mqtt::{mqtt_config, split_topic, TOPIC_PREFIX};
     use crate::handler::models::requests::SensorDataIngestEntry;
     use crate::state::AppState;
-    use crate::test_utils::tests::{
-        create_test_api_keys, create_test_app, create_test_sensors, john,
-    };
+    use crate::test::sensors::tests::{create_test_api_keys, TestSensors};
+    use crate::test::users::tests::JOHN;
+    use crate::test::utils::tests::{create_test_app, sensor_variant_tests};
+    use actix_http::{Request, StatusCode};
+    use log::debug;
+    use rumqttc::{AsyncClient, QoS};
+    use serde::Serialize;
+    use sqlx::PgPool;
+    use std::str::FromStr;
+    use std::time::{Duration, Instant};
+    use actix_http::body::BoxBody;
+    use actix_web::dev::{Service, ServiceResponse};
+    use uuid::Uuid;
 
     pub async fn mqtt_client_publish<T>(
         sensor_id: uuid::Uuid,
@@ -567,8 +567,9 @@ pub mod tests {
                     return Ok(());
                 }
                 if s_after.err_ingest_auth - s_before.err_ingest_auth > 0 {
-                    if expected_status != StatusCode::UNAUTHORIZED {
-                        panic!("{} != {}", expected_status, StatusCode::UNAUTHORIZED);
+                    // MQTT has no status codes, its stats don't distinguish between Unauthorized and Forbidden
+                    if !matches!(expected_status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                        panic!("{} != {} | {}", expected_status, StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN);
                     }
                     return Ok(());
                 }
@@ -598,48 +599,34 @@ pub mod tests {
         }
     }
 
-    #[sqlx::test(
-        migrations = "../migrations",
-        fixtures(
-            "../fixtures/users.sql",
-            "../fixtures/roles.sql",
-            "../fixtures/user_roles.sql"
-        )
-    )]
-    pub async fn test_mqtt(pool: PgPool) {
-        let (_app, state) = create_test_app(pool).await;
-        let test_sens = create_test_sensors(&state).await;
+    sensor_variant_tests!(
+        test_mqtt, test_mqtt_grouped => test_mqtt_body,
+        fixtures("../fixtures/users.sql", "../fixtures/roles.sql", "../fixtures/user_roles.sql")
+    );
+
+    pub async fn test_mqtt_body(_: impl Service<Request, Response=ServiceResponse<BoxBody>, Error=actix_web::Error>,
+                                state: AppState, test_sens: TestSensors) {
         let test_keys = create_test_api_keys(&state).await;
 
-        let target_sensor_own = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor")
-            .unwrap();
         let api_key_write = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_own.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.johns_sensor.id
                     && k.operation == DBOperation::WRITE
             })
             .unwrap()
             .id;
-        let public_sensor = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor5")
-            .unwrap();
 
         // --- Ingest data on a sensor with a valid api key for writing -- should work ---
 
-        let payload = json!({
-            "col1": 42,
-            "col2": 56.789,
-            "col3": "Hello",
-        });
-        let data_entry = Some(vec![SensorDataIngestEntry::from_json(payload, None)]);
+        let data_entry = Some(vec![SensorDataIngestEntry::from_json(
+            test_sens.johns_sensor.generate_valid_sensor_data(),
+            None,
+        )]);
 
         let _ = mqtt_client_publish(
-            target_sensor_own.1,
+            test_sens.johns_sensor.id,
             Some(api_key_write),
             data_entry.clone(),
             StatusCode::OK,
@@ -650,7 +637,7 @@ pub mod tests {
         // --- Ingest empty on a sensor with a valid api key for writing -- should fail ---
 
         let _ = mqtt_client_publish(
-            target_sensor_own.1,
+            test_sens.johns_sensor.id,
             Some(api_key_write),
             Some(()),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -661,7 +648,7 @@ pub mod tests {
         // --- Ingest data on a public sensor without api key -- should work ---
 
         let _ = mqtt_client_publish(
-            public_sensor.1,
+            test_sens.public.id,
             None,
             data_entry.clone(),
             StatusCode::OK,
@@ -672,7 +659,7 @@ pub mod tests {
         // --- Ingest data without a proper api key -- should fail ---
 
         let _ = mqtt_client_publish(
-            target_sensor_own.1,
+            test_sens.johns_sensor.id,
             None,
             data_entry.clone(),
             StatusCode::UNAUTHORIZED,

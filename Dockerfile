@@ -2,7 +2,7 @@
 ################################################################################
 # Create a stage for building the application.
 
-ARG RUST_VERSION=1.87.0
+ARG RUST_VERSION=1.94.0
 
 FROM rust:${RUST_VERSION}-slim-bookworm AS build
 

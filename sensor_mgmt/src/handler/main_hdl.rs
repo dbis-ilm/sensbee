@@ -1,14 +1,13 @@
-use crate::handler::data_transform_hdl;
+use crate::handler::{data_transform_hdl, sensor_group_hdl};
 use crate::handler::models::responses::HealthResponse;
 use crate::handler::{
     auth_hdl, data_hdl, data_ingest::http, live_events_hdl::stream_handler, role_hdl, sensor_hdl,
     user_hdl,
 };
+use crate::utils::AppError;
 use actix_web::http::header;
-use actix_web::{get, web, HttpResponse, Responder};
+use actix_web::{get, web, HttpRequest, HttpResponse, Responder};
 use serde::Serialize;
-use serde_json::json;
-use tracing::error;
 
 use super::event_handler_hdl;
 
@@ -43,32 +42,36 @@ async fn api_base_handler() -> impl Responder {
     HttpResponse::Ok()
 }
 
+/// Default service: requests to unknown routes are answered with 404 in the AppError format
+pub async fn route_not_found(req: HttpRequest) -> Result<HttpResponse, AppError> {
+    Err(AppError::not_found(format!("No route for {} {}", req.method(), req.path())))
+}
+
 /* ------------------------------------------------Helper ------------------------------------------------------------ */
 
-/// Sends the successful result or an error message.
-pub fn send_result<T>(result: &Result<T, anyhow::Error>) -> HttpResponse
+/// Sends the successful result as JSON or returns the error as AppError (logged in AppError::error_response).
+/// anyhow errors wrapping an AppError keep their status, all others become internal errors.
+pub fn json_result<T, E>(result: Result<T, E>) -> Result<HttpResponse, AppError>
 where
     T: Serialize,
+    E: Into<AppError>,
 {
-    match result {
-        Ok(res) => {
-            let mut b = HttpResponse::Ok();
-            b.insert_header(header::ContentType::json());
+    let res = result.map_err(Into::<AppError>::into)?;
+    json_ok(&res)
+}
 
-            let data = serde_json::to_value(&res).unwrap_or_default();
-            if data.is_null() {
-                b.body("{}")
-            } else {
-                b.body(data.to_string())
-            }
-        }
-        Err(e) => {
-            error!("{}", format!("{:?}", e));
+/// Response for successful requests without data to return
+pub fn no_content() -> HttpResponse {
+    HttpResponse::NoContent().finish()
+}
 
-            // Send the error - Error message should not reveal sensitive information!
-            HttpResponse::InternalServerError().json(json!({ "error": e.to_string() }))
-        }
-    }
+/// Serializes the result value as JSON response, a failed serialization is an internal error
+pub fn json_ok<T: Serialize>(res: &T) -> Result<HttpResponse, AppError> {
+    let body = serde_json::to_string(res)?;
+
+    Ok(HttpResponse::Ok()
+        .insert_header(header::ContentType::json())
+        .body(body))
 }
 
 pub fn config(conf: &mut web::ServiceConfig) {
@@ -85,6 +88,13 @@ pub fn config(conf: &mut web::ServiceConfig) {
         .service(sensor_hdl::load_data_chain_handler)
         .service(sensor_hdl::set_data_chain_handler)
         .service(sensor_hdl::delete_data_chain_handler)
+        .service(sensor_group_hdl::list_groups_handler)
+        .service(sensor_group_hdl::get_group_info_handler)
+        .service(sensor_group_hdl::create_sensor_group_handler)
+        .service(sensor_group_hdl::edit_sensor_group_handler)
+        .service(sensor_group_hdl::delete_sensor_group_handler)
+        .service(sensor_group_hdl::add_group_member_handler)
+        .service(sensor_group_hdl::create_group_member_handler)
         .service(data_transform_hdl::list_data_transformer_handler)
         .service(data_transform_hdl::load_data_transformer_handler)
         .service(data_transform_hdl::create_data_transformer_handler)
@@ -115,6 +125,7 @@ pub fn config(conf: &mut web::ServiceConfig) {
     let auth_scope = web::scope("/auth")
         .service(auth_hdl::login_user_handler)
         .service(auth_hdl::logout_user_handler)
+        .service(auth_hdl::validate_token_handler)
         .service(auth_hdl::openid_available_auth_handler)
         .service(auth_hdl::openid_auth_callback_handler);
 
@@ -127,7 +138,7 @@ pub fn config(conf: &mut web::ServiceConfig) {
 pub mod tests {
     use super::*;
     use crate::state::init_app_state;
-    use crate::test_utils::tests::{create_test_app, execute_request};
+    use crate::test::utils::tests::{create_test_app, execute_request};
     use actix_http::Method;
     use actix_web::http::StatusCode;
     use actix_web::{test, App};

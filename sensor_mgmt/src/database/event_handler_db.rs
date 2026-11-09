@@ -29,13 +29,13 @@ pub async fn load(id: uuid::Uuid, db: &PgPool) -> anyhow::Result<EventHandler, A
         .fetch_optional(db)
         .await?;
     if res.is_none() {
-        return Err(AppError::not_found2(format!(
+        return Err(AppError::not_found(format!(
             "event_handler {} not found",
             id
         )));
     }
 
-    return Ok(res.unwrap());
+    Ok(res.unwrap())
 }
 
 ///
@@ -79,10 +79,10 @@ pub async fn delete(id: uuid::Uuid, db: &PgPool) -> anyhow::Result<(), AppError>
         .await?;
     if rows.rows_affected() == 0 {
         let _ = tx.rollback().await;
-        return AppError::not_found(format!("event_handler with uuid {} does not exist", id));
+        return Err(AppError::not_found(format!("event_handler with uuid {} does not exist", id)));
     }
 
-    let _ = tx.commit().await.unwrap();
+    tx.commit().await?;
 
     let _ = signal_handler_change(db).await?;
 

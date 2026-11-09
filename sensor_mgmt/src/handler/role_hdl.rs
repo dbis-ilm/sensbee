@@ -4,7 +4,8 @@ use crate::database::models::role::Role;
 use crate::database::role_db;
 use crate::handler::{main_hdl, policy};
 use crate::state::AppState;
-use actix_web::{delete, get, post, web, Responder};
+use crate::utils::AppError;
+use actix_web::{delete, get, post, web, HttpResponse};
 
 /* ------------------------------------------------ Roles -------------------------------------------------- */
 
@@ -24,20 +25,14 @@ const COMMON_TAG: &str = "Roles";
 async fn list_roles_handler(
     state: web::Data<AppState>,
     jwt: jwt_auth::JwtMiddleware,
-) -> impl Responder {
+) -> Result<HttpResponse, AppError> {
     // Every user may list all roles in the system (required for sensor permissions assignment)
 
-    let user_id = jwt.user_id;
-
-    let login_check = policy::require_login(user_id, &state).await;
-
-    if login_check.is_some() {
-        return login_check.unwrap();
-    }
+    policy::require_login(jwt.user_id, &state).await?;
 
     let result = role_db::list_roles(&state).await;
 
-    main_hdl::send_result(&result)
+    main_hdl::json_result(result)
 }
 
 #[utoipa::path(
@@ -50,7 +45,8 @@ async fn list_roles_handler(
     tag = COMMON_TAG,
     responses(
         (status = 200, description = "Returns the role on successful creation.", body = Role),
-        (status = 401, description= "Returns an unauthorized error if no valid admin token was provided."),
+        (status = 401, description= "Returns an unauthorized error if no valid token was provided."),
+        (status = 403, description= "Returns a forbidden error if the user is not an admin."),
         (status = 500, description= "Returns an error if the role couldn't be created."),
     ),
     security(("JWT" = [])),
@@ -60,20 +56,14 @@ async fn create_role_handler(
     body: web::Json<CreateRoleRequest>,
     state: web::Data<AppState>,
     jwt: jwt_auth::JwtMiddleware,
-) -> impl Responder {
+) -> Result<HttpResponse, AppError> {
     // Only admins may create new roles
 
-    let user_id = jwt.user_id;
-
-    let admin_check = policy::require_admin(user_id, &state).await;
-
-    if admin_check.is_some() {
-        return admin_check.unwrap();
-    }
+    policy::require_admin(jwt.user_id, &state).await?;
 
     let result = role_db::create_role(body.name.clone(), &state).await;
 
-    main_hdl::send_result(&result)
+    main_hdl::json_result(result)
 }
 
 #[utoipa::path(
@@ -82,8 +72,11 @@ async fn create_role_handler(
     params( ("id" = String, Path, description = "The uuid of the role", example = json!(uuid::Uuid::new_v4().to_string()))),
     tag = COMMON_TAG,
     responses(
-        (status = 200, description = "Returns ok on the successful deletion."),
-        (status = 401, description= "Returns an unauthorized error if no valid admin token was provided."),
+        (status = 204, description = "Returns NO_CONTENT on the successful deletion."),
+        (status = 401, description= "Returns an unauthorized error if no valid token was provided."),
+        (status = 403, description= "Returns a forbidden error if the user is not an admin."),
+        (status = 400, description= "Returns a bad request error if the role is a system role."),
+        (status = 404, description= "Returns a not found error if the role does not exist."),
         (status = 500, description= "Returns an error if the role couldn't be deleted."),
     ),
     security(("JWT" = [])),
@@ -93,22 +86,16 @@ async fn delete_role_handler(
     params: web::Path<uuid::Uuid>,
     state: web::Data<AppState>,
     jwt: jwt_auth::JwtMiddleware,
-) -> impl Responder {
+) -> Result<HttpResponse, AppError> {
     // Only admins may delete existing roles
 
-    let user_id = jwt.user_id;
-
-    let admin_check = policy::require_admin(user_id, &state).await;
-
-    if admin_check.is_some() {
-        return admin_check.unwrap();
-    }
+    policy::require_admin(jwt.user_id, &state).await?;
 
     let id = params.into_inner();
 
-    let result = role_db::delete_role(id, false, &state).await;
+    role_db::delete_role(id, false, &state).await?;
 
-    main_hdl::send_result(&result)
+    Ok(main_hdl::no_content())
 }
 
 /* ------------------------------------------------ Tests ------------------------------------------------------------ */
@@ -121,11 +108,16 @@ mod tests {
         ROLE_SYSTEM_ADMIN, ROLE_SYSTEM_GUEST, ROLE_SYSTEM_ROOT, ROLE_SYSTEM_USER,
     };
     use crate::features::cache;
-    use crate::test_utils::tests::{
-        anne, create_test_api_keys, create_test_app, create_test_sensors, execute_request, john,
-        login, test_invalid_auth, TEST_ROLE, TEST_ROLE2, TEST_ROLE_THAT_NOT_EXISTS_BUT_IS_VALID,
-        TEST_SYS_ROLE, TEST_SYS_ROLE2,
+    use crate::test::auth::tests::login;
+    use crate::test::roles::tests::{
+        TEST_ROLE, TEST_ROLE2, TEST_ROLE_THAT_NOT_EXISTS_BUT_IS_VALID, TEST_SYS_ROLE,
+        TEST_SYS_ROLE2,
     };
+    use crate::test::sensors::tests::create_test_api_keys;
+    use crate::test::sensors::tests::create_test_sensors_new;
+    use crate::test::users::tests::{ANNE, JOHN};
+
+    use crate::test::utils::tests::{create_test_app, execute_request, test_invalid_auth};
     use actix_http::{Method, StatusCode};
     use serde_json::{json, Value};
     use sqlx::PgPool;
@@ -139,7 +131,7 @@ mod tests {
 
         // -- List all roles as normal user - Should succeed --
 
-        let token = login(&john(), &state).await;
+        let token = login(&JOHN, &state).await;
 
         let body = execute_request(
             "/api/roles/list",
@@ -165,7 +157,7 @@ mod tests {
             ROLE_SYSTEM_ROOT,
         ];
 
-        let present_role_names: Vec<uuid::Uuid> = body
+        let present_role_names: Vec<Uuid> = body
             .as_array()
             .unwrap_or(&vec![])
             .iter()
@@ -203,7 +195,7 @@ mod tests {
 
         // --- Create new role as normal user - Should fail ---
 
-        let token = login(&john(), &state).await;
+        let token = login(&JOHN, &state).await;
 
         let _ = execute_request(
             "/api/roles/create",
@@ -211,18 +203,18 @@ mod tests {
             None,
             Some(json!({"name":"new_role"})),
             Some(token.clone()),
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             &app,
         )
         .await;
 
         // --- Create new role as admin user - Should succeed ---
 
-        role_db::assign_role(anne().id, ROLE_SYSTEM_ADMIN, true, &state)
+        role_db::assign_role(ANNE.id, ROLE_SYSTEM_ADMIN, true, &state)
             .await
             .expect("Failed to make Anne admin!");
 
-        let token = login(&anne(), &state).await;
+        let token = login(&ANNE, &state).await;
 
         let _ = execute_request(
             "/api/roles/create",
@@ -253,12 +245,8 @@ mod tests {
     async fn test_delete_role(pool: PgPool) {
         let (app, state) = create_test_app(pool).await;
 
-        let test_sens = create_test_sensors(&state).await;
+        let test_sens = create_test_sensors_new(&state).await;
         let test_keys = create_test_api_keys(&state).await;
-        let target_sensor_allowed = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor2")
-            .unwrap();
 
         test_invalid_auth(
             format!("/api/roles/{}/delete", TEST_ROLE).as_str(),
@@ -271,7 +259,7 @@ mod tests {
 
         // --- Delete existing non-system role as normal user - Should fail ---
 
-        let token = login(&john(), &state).await;
+        let token = login(&JOHN, &state).await;
 
         let _ = execute_request(
             format!("/api/roles/{}/delete", TEST_ROLE).as_str(),
@@ -279,18 +267,18 @@ mod tests {
             None,
             None::<Value>,
             Some(token.clone()),
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             &app,
         )
         .await;
 
         // --- Delete existing non-system role as admin user - Should succeed ---
 
-        role_db::assign_role(anne().id, ROLE_SYSTEM_ADMIN, true, &state)
+        role_db::assign_role(ANNE.id, ROLE_SYSTEM_ADMIN, true, &state)
             .await
             .expect("Failed to make Anne admin!");
 
-        let token = login(&anne(), &state).await;
+        let token = login(&ANNE, &state).await;
 
         let _ = execute_request(
             format!("/api/roles/{}/delete", TEST_ROLE).as_str(),
@@ -298,14 +286,14 @@ mod tests {
             None,
             None::<Value>,
             Some(token.clone()),
-            StatusCode::OK,
+            StatusCode::NO_CONTENT,
             &app,
         )
         .await;
 
         // Check if john is no longer assigned to this role
 
-        let john = cache::request_user(john().id, &state).await.unwrap();
+        let john = cache::request_user(JOHN.id, &state).await.unwrap();
 
         assert!(john.roles.iter().find(|r| r.id.eq(&TEST_ROLE)).is_none());
 
@@ -321,7 +309,7 @@ mod tests {
             None,
             None::<Value>,
             Some(token.clone()),
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::NOT_FOUND,
             &app,
         )
         .await;
@@ -334,7 +322,7 @@ mod tests {
             None,
             None::<Value>,
             Some(token.clone()),
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             &app,
         )
         .await;
@@ -347,7 +335,7 @@ mod tests {
 
         let john_keys: Vec<ApiKey> = test_keys
             .iter()
-            .filter(|k| k.user_id == tests::john().id && k.sensor_id == target_sensor_allowed.1)
+            .filter(|k| k.user_id == JOHN.id && k.sensor_id == test_sens.annes_sensor.id)
             .cloned()
             .collect();
 

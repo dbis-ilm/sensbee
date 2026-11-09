@@ -1,13 +1,13 @@
 use sensor_mgmt::features::config::database_url;
 use sqlx::postgres::PgPoolOptions;
 use tasks_lib::InternalState;
+#[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info};
 
 mod tasks;
 
 /*
-
 Thread main : Configuration & Handler Management
     Listen for DB changes
     -> New event listener
@@ -36,8 +36,6 @@ Thread pool:
     -> Grab a handler and lock it
     -> Run the handler
     -> Release the lock
-
-    TODO should we somehow track which handler handeld which event?
 */
 
 #[tokio::main]
@@ -74,17 +72,27 @@ async fn main() {
     // --- Graceful Shutdown ---
 
     #[cfg(unix)]
-    let mut sigterm = signal(SignalKind::terminate()).expect("Failed to create SIGTERM listener");
-    #[cfg(not(unix))]
-    let sigterm_future = std::future::pending();
+    {
+        let mut sigterm =
+            signal(SignalKind::terminate()).expect("Failed to create SIGTERM listener");
 
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            info!("\nCtrl+C received!");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("\nCtrl+C received!");
+            }
+            _ = sigterm.recv() => {
+                info!("\nSIGTERM received!");
+            }
         }
-        _ = sigterm.recv() => {
-            info!("\nSIGTERM received!");
-        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("Failed to listen for Ctrl+C");
+
+        info!("\nCtrl+C received!");
     }
 
     let _ = sensor_mgmt::features::telemetry::stop_telemetry(a, b, c);

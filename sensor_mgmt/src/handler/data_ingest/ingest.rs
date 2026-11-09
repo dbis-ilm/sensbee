@@ -1,7 +1,6 @@
 use crate::database::data_db::add_sensor_data;
 use crate::database::models::db_structs::DBOperation;
-use crate::features::user_sens_perm::UserSensorPerm;
-use crate::features::{cache, sensor_data_transform};
+use crate::features::sensor_data_transform;
 use crate::handler::policy;
 use crate::state::AppState;
 use crate::utils::AppError;
@@ -71,39 +70,19 @@ pub async fn ingest_data_buisness_logic(
 ) -> anyhow::Result<bool, AppError> {
     // TODO Set first msg if its not already set
 
-    // Retrieve key and check access
-    let api_key = match api_key {
-        Some(key) => cache::request_api_key(key, &state).await,
-        None => None,
-    };
-    let has_access = match api_key {
-        Some(key) => key.sensor_id == sensor_id && key.operation == DBOperation::WRITE,
-        None => policy::require_sensor_permission(None, sensor_id, UserSensorPerm::Write, &state)
-            .await
-            .is_none(),
-    };
-    if !has_access {
-        return Err(AppError::unauthorized_generic2()).into();
-    }
+    // Check key or guest access and get all required info on the sensor
+    let sensor = Arc::new(
+        policy::require_sensor_key_permission(sensor_id, api_key, DBOperation::WRITE, &state).await?,
+    );
 
     // Data sanity check
     if data.len() == 0 {
-        return AppError::internal("missing data to insert".to_string());
+        return Err(AppError::bad_request("missing data to insert"));
     }
-
-    // Get all required info on the sensor
-    let sensor_opt = cache::request_sensor(sensor_id, &state).await;
-    if sensor_opt.is_none() {
-        return AppError::internal(format!("could not find sensor with id: '{}'", sensor_id));
-    }
-    let sensor = Arc::new(sensor_opt.unwrap());
 
     // Transform data into ingestable format
-    let tr_res = sensor_data_transform::transform(sensor.clone(), data, &state).await;
-    if let Err(err) = tr_res {
-        return AppError::internal(format!("data transform failed with: {}", err));
-    }
-    let data = tr_res.unwrap();
+    // Invalid data of the caller is a bad request, failures of the transformer are internal errors
+    let data = sensor_data_transform::transform(sensor.clone(), data, &state).await?;
 
     // If the vec is empty we dont need to bother with query creation
     if data.len() == 0 {
@@ -111,10 +90,7 @@ pub async fn ingest_data_buisness_logic(
     }
 
     // insert data into db
-    let res = add_sensor_data(sensor, &data, state.clone()).await;
-    if res.is_err() {
-        return AppError::db(format!("{:?}", res));
-    }
+    add_sensor_data(sensor, &data, state.clone()).await?;
 
     Ok(true)
 }
@@ -125,13 +101,14 @@ pub async fn ingest_data_buisness_logic(
 pub mod tests {
     use super::*;
     use crate::database::models::db_structs::DBOrdering;
+    use crate::database::models::sensor::ColumnType;
     use crate::handler::data_ingest::mqtt::tests::mqtt_client_publish;
     use crate::handler::models::requests::{
         DataLoadRequestParams, SensorDataIngestEntry, TransportProto,
     };
-    use crate::test_utils::tests::{
-        create_test_api_keys, create_test_app, create_test_sensors, execute_request, john,
-    };
+    use crate::test::sensors::tests::{create_test_api_keys, TestSensors};
+    use crate::test::users::tests::JOHN;
+    use crate::test::utils::tests::{create_test_app, execute_request, sensor_variant_tests};
     use actix_http::{Method, Request};
     use actix_web::body::BoxBody;
     use actix_web::dev::{Service, ServiceResponse};
@@ -145,8 +122,8 @@ pub mod tests {
     use uuid::Uuid;
 
     async fn ingest_data<T>(
-        sensor_id: uuid::Uuid,
-        api_key: Option<uuid::Uuid>,
+        sensor_id: Uuid,
+        api_key: Option<Uuid>,
         proto: TransportProto,
         method: Method,
         params: Option<Vec<(String, String)>>,
@@ -188,42 +165,20 @@ pub mod tests {
         }
     }
 
-    #[sqlx::test(
-        migrations = "../migrations",
-        fixtures(
-            "../fixtures/users.sql",
-            "../fixtures/roles.sql",
-            "../fixtures/user_roles.sql"
-        )
-    )]
-    async fn test_ingest_sensor(pool: PgPool) {
-        let (app, state) = create_test_app(pool).await;
+    sensor_variant_tests!(
+        test_ingest_sensor, test_ingest_sensor_grouped => test_ingest_sensor_body,
+        fixtures("../fixtures/users.sql", "../fixtures/roles.sql", "../fixtures/user_roles.sql")
+    );
 
-        let test_sens = create_test_sensors(&state).await;
+    async fn test_ingest_sensor_body(app: impl Service<Request, Response=ServiceResponse<BoxBody>, Error=actix_web::Error>,
+                                     state: AppState, test_sens: TestSensors) {
         let test_keys = create_test_api_keys(&state).await;
-
-        let target_sensor_own = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor")
-            .unwrap();
-        let target_sensor_allowed = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor2")
-            .unwrap();
-        let target_sensor_not_allowed = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor4")
-            .unwrap();
-        let public_sensor = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor5")
-            .unwrap();
 
         let api_key_write_own = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_own.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.johns_sensor.id
                     && k.operation == DBOperation::WRITE
             })
             .unwrap()
@@ -232,8 +187,8 @@ pub mod tests {
         let api_key_read = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_allowed.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.annes_sensor.id
                     && k.operation == DBOperation::READ
             })
             .unwrap()
@@ -242,25 +197,23 @@ pub mod tests {
         let api_key_write = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_allowed.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.annes_sensor.id
                     && k.operation == DBOperation::WRITE
             })
             .unwrap()
             .id;
 
-        let payload = json!({
-            "col1": 42,
-            "col2": 56.789,
-            "col3": "Hello",
-        });
-        let data_entry = SensorDataIngestEntry::from_json(payload, None);
+        let data_entry = SensorDataIngestEntry::from_json(
+            test_sens.johns_sensor.generate_valid_sensor_data(),
+            None,
+        );
 
         for proto in TransportProto::iterator() {
             // --- Ingest allowed (his own) sensor data as john with key - Should succeed ---
 
             ingest_data(
-                target_sensor_own.1,
+                test_sens.johns_sensor.id,
                 Some(api_key_write_own),
                 *proto,
                 Method::POST,
@@ -276,7 +229,7 @@ pub mod tests {
             // --- Ingest allowed sensor data as john with key - Should succeed ---
 
             ingest_data(
-                target_sensor_allowed.1,
+                test_sens.annes_sensor.id,
                 Some(api_key_write),
                 *proto,
                 Method::POST,
@@ -292,14 +245,14 @@ pub mod tests {
             // --- Ingest allowed sensor as john with valid key but wrong op (READ) - Should fail ---
 
             ingest_data(
-                target_sensor_allowed.1,
+                test_sens.annes_sensor.id,
                 Some(api_key_read),
                 *proto,
                 Method::POST,
                 None,
                 Some(vec![data_entry.clone()]),
                 None,
-                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN,
                 &app,
                 state.clone(),
             )
@@ -308,14 +261,14 @@ pub mod tests {
             // --- Ingest un-allowed sensor with valid key (john) of wrong sensor - Should fail ---
 
             ingest_data(
-                target_sensor_not_allowed.1,
+                test_sens.inaccessible.id,
                 Some(api_key_write),
                 *proto,
                 Method::POST,
                 None,
                 Some(vec![data_entry.clone()]),
                 None,
-                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN,
                 &app,
                 state.clone(),
             )
@@ -324,7 +277,7 @@ pub mod tests {
             // --- Ingest sensor with invalid key - Should fail ---
 
             ingest_data(
-                target_sensor_not_allowed.1,
+                test_sens.inaccessible.id,
                 Some(Uuid::new_v4()),
                 *proto,
                 Method::POST,
@@ -339,6 +292,12 @@ pub mod tests {
 
             // --- Ingest non-existing sensor without key - Should fail ---
 
+            // MQTT has no status codes, its stats only distinguish auth errors from other errors
+            let expected_status = match proto {
+                TransportProto::HTTP => StatusCode::NOT_FOUND,
+                TransportProto::MQTT => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+
             ingest_data(
                 Uuid::new_v4(),
                 None,
@@ -347,7 +306,7 @@ pub mod tests {
                 None,
                 Some(vec![data_entry.clone()]),
                 None,
-                StatusCode::INTERNAL_SERVER_ERROR,
+                expected_status,
                 &app,
                 state.clone(),
             )
@@ -356,7 +315,7 @@ pub mod tests {
             // --- Ingest public sensor without key - Should succeed ---
 
             ingest_data(
-                public_sensor.1,
+                test_sens.public.id,
                 None,
                 *proto,
                 Method::POST,
@@ -372,14 +331,14 @@ pub mod tests {
             // --- Ingest public sensor with valid key of wrong sensor - Should fail ---
 
             ingest_data(
-                public_sensor.1,
+                test_sens.public.id,
                 Some(api_key_write),
                 *proto,
                 Method::POST,
                 None,
                 Some(vec![data_entry.clone()]),
                 None,
-                StatusCode::UNAUTHORIZED,
+                StatusCode::FORBIDDEN,
                 &app,
                 state.clone(),
             )
@@ -388,7 +347,7 @@ pub mod tests {
             // --- Ingest public sensor with invalid key - Should succeed ---
 
             ingest_data(
-                public_sensor.1,
+                test_sens.public.id,
                 Some(Uuid::new_v4()),
                 *proto,
                 Method::POST,
@@ -409,16 +368,14 @@ pub mod tests {
 
             // --- Some columns invalid - should be inserted as NULLs
 
-            let payload = {
-                json!({
-                    "col1": "42",
-                    "col2": "56.789",
-                    "col3": "42",
-                })
-            };
+            let payload = test_sens.public.generate_sensor_data(
+                Some(json!("56.789")),
+                Some(json!("42")),
+                Some(json!("42")),
+            );
 
             ingest_data(
-                public_sensor.1,
+                test_sens.public.id,
                 None,
                 *proto,
                 Method::POST,
@@ -434,7 +391,7 @@ pub mod tests {
             // Check result
 
             let body = execute_request(
-                &format!("/api/sensors/{}/data/load", public_sensor.1),
+                &format!("/api/sensors/{}/data/load", test_sens.public.id),
                 Method::GET,
                 Some(req_payload.to_vector()),
                 None::<Value>,
@@ -444,29 +401,25 @@ pub mod tests {
             )
             .await;
 
-            let expected_result = {
-                json!({
-                    "col1": null,
-                    "col2": null,
-                    "col3": "42",
-                })
-            };
+            let expected_result = test_sens.public.generate_sensor_data(
+                Some(json!(null)),
+                Some(json!(null)),
+                Some(json!("42")),
+            );
 
             let elm = body.as_array().unwrap().first().unwrap();
             assert!(compare_payload(&expected_result, elm.as_object().unwrap()));
 
             // --- All columns invalid - should be inserted as NULLs
 
-            let payload = {
-                json!({
-                    "col1": "42",
-                    "col2": "56.789",
-                    "col3": 42,
-                })
-            };
+            let payload = test_sens.public.generate_sensor_data(
+                Some(json!("56.789")),
+                Some(json!("42")),
+                Some(json!(42)),
+            );
 
             ingest_data(
-                public_sensor.1,
+                test_sens.public.id,
                 None,
                 *proto,
                 Method::POST,
@@ -482,7 +435,7 @@ pub mod tests {
             // Check result
 
             let body = execute_request(
-                &format!("/api/sensors/{}/data/load", public_sensor.1),
+                &format!("/api/sensors/{}/data/load", test_sens.public.id),
                 Method::GET,
                 Some(req_payload.to_vector()),
                 None::<Value>,
@@ -492,13 +445,11 @@ pub mod tests {
             )
             .await;
 
-            let expected_result = {
-                json!({
-                    "col1": null,
-                    "col2": null,
-                    "col3": null,
-                })
-            };
+            let expected_result = test_sens.public.generate_sensor_data(
+                Some(json!(null)),
+                Some(json!(null)),
+                Some(json!(null)),
+            );
 
             let elm = body.as_array().unwrap().first().unwrap();
             assert!(compare_payload(&expected_result, elm.as_object().unwrap()));
@@ -508,13 +459,13 @@ pub mod tests {
             let payload = {
                 json!({
                     "xz": 42,
-                    "col2": 56.789,
+                    test_sens.public.columns.split_at(1).1.first().unwrap().name.to_string(): 56.789,
                     "bv": 42,
                 })
             };
 
             ingest_data(
-                public_sensor.1,
+                test_sens.public.id,
                 None,
                 *proto,
                 Method::POST,
@@ -530,7 +481,7 @@ pub mod tests {
             // Check result
 
             let body = execute_request(
-                &format!("/api/sensors/{}/data/load", public_sensor.1),
+                &format!("/api/sensors/{}/data/load", test_sens.public.id),
                 Method::GET,
                 Some(req_payload.to_vector()),
                 None::<Value>,
@@ -540,16 +491,19 @@ pub mod tests {
             )
             .await;
 
-            let expected_result = {
-                json!({
-                    "col1": null,
-                    "col2": 56.789,
-                    "col3": null,
-                })
-            };
+            let expected_result = test_sens.public.generate_sensor_data(
+                Some(json!(56.789)),
+                Some(json!(null)),
+                Some(json!(null)),
+            );
 
-            let elm = body.as_array().unwrap().first().unwrap();
-            assert!(compare_payload(&expected_result, elm.as_object().unwrap()));
+            let elem = body.as_array().unwrap().first().unwrap();
+            assert!(
+                compare_payload(&expected_result, elem.as_object().unwrap()),
+                "{:?}\n!=\n{:?}\n",
+                expected_result,
+                elem
+            );
 
             // --- All invalid col names - Insertion should fail
 
@@ -562,14 +516,18 @@ pub mod tests {
             };
 
             ingest_data(
-                public_sensor.1,
+                test_sens.public.id,
                 None,
                 *proto,
                 Method::POST,
                 None,
                 Some(vec![SensorDataIngestEntry::from_json(payload, None)]),
                 None,
-                StatusCode::INTERNAL_SERVER_ERROR,
+                // MQTT has no status codes, its stats only distinguish auth errors from other errors
+                match proto {
+                    TransportProto::HTTP => StatusCode::BAD_REQUEST,
+                    TransportProto::MQTT => StatusCode::INTERNAL_SERVER_ERROR,
+                },
                 &app,
                 state.clone(),
             )
@@ -586,17 +544,17 @@ pub mod tests {
             let mut data_entries: Vec<SensorDataIngestEntry> = Vec::new();
 
             for _ in 0..amount {
-                let payload = json!({
-                    "col1": 99999,
-                    "col2": 56.789,
-                    "col3": "Hello",
-                });
+                let payload = test_sens.public.generate_sensor_data(
+                    Some(json!(56.789)),
+                    Some(json!(99999)),
+                    Some(json!("Hello")),
+                );
 
                 data_entries.push(SensorDataIngestEntry::from_json(payload, None));
             }
 
             ingest_data(
-                public_sensor.1,
+                test_sens.public.id,
                 None,
                 *proto,
                 Method::POST,
@@ -612,7 +570,7 @@ pub mod tests {
             // Check result
 
             let body = execute_request(
-                &format!("/api/sensors/{}/data/load", public_sensor.1),
+                &format!("/api/sensors/{}/data/load", test_sens.public.id),
                 Method::GET,
                 Some(req_payload.to_vector()),
                 None::<Value>,
@@ -629,7 +587,17 @@ pub mod tests {
                 assert_eq!(
                     elm.as_object()
                         .unwrap()
-                        .get("col1")
+                        .get(
+                            test_sens
+                                .public
+                                .columns
+                                .iter()
+                                .find(|e| e.val_type == ColumnType::INT)
+                                .unwrap()
+                                .name
+                                .0
+                                .as_str()
+                        )
                         .unwrap()
                         .as_i64()
                         .unwrap(),
@@ -665,11 +633,11 @@ pub mod tests {
                 let time: NaiveDateTime = Utc::now().naive_utc()
                     + chrono::Duration::milliseconds((i * delay_per_tup) as i64);
 
-                let payload = json!({
-                    "col1": i,
-                    "col2": 56.789,
-                    "col3": "Hello",
-                });
+                let payload = test_sens.public.generate_sensor_data(
+                    Some(json!(56.789)),
+                    Some(json!(i)),
+                    Some(json!("Hello")),
+                );
 
                 data_entries.push(SensorDataIngestEntry::from_json(payload, Some(time)));
             }
@@ -681,7 +649,7 @@ pub mod tests {
             .await;
 
             ingest_data(
-                public_sensor.1,
+                test_sens.public.id,
                 None,
                 *proto,
                 Method::POST,
@@ -697,7 +665,7 @@ pub mod tests {
             // Check result
 
             let body = execute_request(
-                &format!("/api/sensors/{}/data/load", public_sensor.1),
+                &format!("/api/sensors/{}/data/load", test_sens.public.id),
                 Method::GET,
                 Some(req_payload.to_vector()),
                 None::<Value>,
@@ -712,11 +680,21 @@ pub mod tests {
                 assert_eq!(
                     elm.as_object()
                         .unwrap()
-                        .get("col1")
+                        .get(
+                            test_sens
+                                .public
+                                .columns
+                                .iter()
+                                .find(|e| e.val_type == ColumnType::INT)
+                                .unwrap()
+                                .name
+                                .0
+                                .as_str()
+                        )
                         .unwrap()
                         .as_i64()
                         .unwrap(),
-                    (amount - 1 - index as i32) as i64
+                    (amount - 1 - index as u64) as i64
                 );
             }
         }

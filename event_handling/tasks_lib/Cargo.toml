@@ -11,7 +11,7 @@ linkme = "0.3.33"
 tracing = "0.1"
 serde_json = "1.0"
 
-tracing-opentelemetry = "0.31"
+tracing-opentelemetry = "0.32.1"
 
 #
 sensor_mgmt = { path = "../../sensor_mgmt" }

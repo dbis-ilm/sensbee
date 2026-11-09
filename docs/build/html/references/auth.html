@@ -5,10 +5,10 @@
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Server Configuration" href="config.html"><link rel="prev" title="Testing" href="../developer-guide/testing.html">
 
-    <!-- Generated with Sphinx 8.2.3 and Furo 2025.09.25 -->
+    <!-- Generated with Sphinx 8.2.3 and Furo 2025.12.19 -->
         <title>Authentication &amp; Authorization - SensBee - Sensor Database Engine documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
-    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=580074bf" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
     
@@ -219,6 +219,7 @@
 <li class="toctree-l1"><a class="reference internal" href="user.html">User</a></li>
 <li class="toctree-l1"><a class="reference internal" href="roles.html">Roles</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sensor.html">Sensors</a></li>
+<li class="toctree-l1"><a class="reference internal" href="sensor-groups.html">Sensor Groups</a></li>
 <li class="toctree-l1"><a class="reference internal" href="data-transformer.html">Data Transformer</a></li>
 <li class="toctree-l1"><a class="reference internal" href="event-system.html">Event System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="arch.html">Architecture</a></li>
@@ -262,21 +263,18 @@
         <article role="main" id="furo-main-content">
           <section id="authentication-authorization">
 <span id="ref-auth"></span><h1>Authentication &amp; Authorization<a class="headerlink" href="#authentication-authorization" title="Link to this heading">¶</a></h1>
-<p>To access endpoints that require authorized access the request must contain an Authorization header.
-Receiving such a header is done via one the following methods:</p>
+<p>To access endpoints that require authorized access the request must provide a valid Authorization Token.
+The existence of a token is checked in the following locations and given order:</p>
+<p>A cookie with the name <cite>sensbee_session</cite>.</p>
+<p>An authorization header in the form of a <a class="reference external" href="https://swagger.io/docs/specification/v3_0/authentication/bearer-authentication/">Bearer Token</a>.</p>
+<p>Or via the <cite>jwt</cite> query parameter.</p>
+<p>More details about the implementation can be found in <cite>sensor_mgmt/authentication/jwt_auth.rs</cite>.</p>
+<p>Generating this token can be done via the following methods:</p>
 <section id="authentication">
 <h2>Authentication<a class="headerlink" href="#authentication" title="Link to this heading">¶</a></h2>
 <p>To authenticate a user we use <a class="reference external" href="https://openid.net/developers/how-connect-works">OpenID Connect</a>.</p>
 <p>You can also use any other OIDC server by simply providing its credentials.
 Once OIDC credentials have been created add them to the <a class="reference internal" href="config.html#config"><span class="std std-ref">Server Configuration</span></a>.</p>
-<section id="mock-oidc">
-<h3>Mock OIDC<a class="headerlink" href="#mock-oidc" title="Link to this heading">¶</a></h3>
-<p>By default the repository comes with a preconfigured mock OIDC. It will always respond with a successfully login for the same user.</p>
-<div class="admonition caution">
-<p class="admonition-title">Caution</p>
-<p>This should only be used for local development or CI.</p>
-</div>
-</section>
 <section id="dbis-authentik">
 <h3>DBIS Authentik<a class="headerlink" href="#dbis-authentik" title="Link to this heading">¶</a></h3>
 <p>For projects at TU Ilmenau we provide a ready to use Authentik based OIDC upon request.</p>
@@ -351,7 +349,6 @@ To switch to an authorized session use the red reload button to clear all sessio
             <ul>
 <li><a class="reference internal" href="#">Authentication &amp; Authorization</a><ul>
 <li><a class="reference internal" href="#authentication">Authentication</a><ul>
-<li><a class="reference internal" href="#mock-oidc">Mock OIDC</a></li>
 <li><a class="reference internal" href="#dbis-authentik">DBIS Authentik</a></li>
 <li><a class="reference internal" href="#google-s-oidc">Google’s OIDC</a></li>
 </ul>

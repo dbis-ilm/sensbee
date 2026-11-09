@@ -1,4 +1,6 @@
-use serde::de::{self, Visitor};
+use actix_web::error::JsonPayloadError;
+use actix_web::web::{JsonConfig, PathConfig, QueryConfig};
+use serde::de::{self, Deserialize, Visitor};
 use serde::{self, Deserializer};
 use std::fmt;
 use utoipa::openapi::{Object, ObjectBuilder};
@@ -21,8 +23,8 @@ pub fn uuid_schema() -> Object {
 pub const QUERY_PARAM_LIST_SEP: &str = ",";
 
 // Trait to define the conversion logic from query parameter string to object
-pub trait QueryParam {
-    fn from_query_param(param: String) -> Self;
+pub trait QueryParam: Sized {
+    fn from_query_param(param: String) -> Result<Self, String>;
 
     fn to_query_param(&self) -> String;
 }
@@ -62,7 +64,7 @@ where
             let mut items = Vec::new();
 
             for param in v.split(QUERY_PARAM_LIST_SEP) {
-                items.push(T::from_query_param(param.to_string()));
+                items.push(T::from_query_param(param.to_string()).map_err(E::custom)?);
             }
 
             Ok(Some(items))
@@ -70,6 +72,67 @@ where
     }
 
     deserializer.deserialize_any(StringVecVisitor(std::marker::PhantomData::<T>))
+}
+
+/// Query extractor that behaves like `actix_web::web::Query<T>` but matches
+/// query parameter names case-insensitively.
+pub struct CIQuery<T>(pub T);
+
+impl<T> CIQuery<T> {
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> std::ops::Deref for CIQuery<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for CIQuery<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: de::DeserializeOwned> actix_web::FromRequest for CIQuery<T> {
+    type Error = actix_web::Error;
+    type Future = std::future::Ready<Result<Self, Self::Error>>;
+
+    fn from_request(req: &actix_web::HttpRequest, _payload: &mut actix_web::dev::Payload) -> Self::Future {
+        let result: Result<Self, actix_web::Error> = serde_urlencoded::from_str::<Vec<(String, String)>>(req.query_string())
+            .map_err(|e| AppError::bad_request(format!("Invalid query string: {e}")).into())
+            .and_then(|pairs| {
+                let lowered: Vec<(String, String)> = pairs
+                    .into_iter()
+                    .map(|(k, v)| (k.to_lowercase(), v))
+                    .collect();
+                serde_urlencoded::to_string(&lowered).map_err(|e| {
+                    AppError::internal(format!("Query re-encode error: {e}")).into()
+                })
+            })
+            .and_then(|qs| {
+                serde_urlencoded::from_str::<T>(&qs)
+                    .map_err(|e| AppError::bad_request(format!("Invalid query parameters: {e}")).into())
+            })
+            .map(CIQuery);
+
+        std::future::ready(result)
+    }
+}
+
+/// Deserializes any `FromStr` value, relying on the type's own `FromStr` for case handling
+pub fn deserialize_from_str<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: std::str::FromStr,
+    T::Err: fmt::Display,
+{
+    let s = String::deserialize(deserializer)?;
+    s.parse::<T>().map_err(de::Error::custom)
 }
 
 /* ------------------------------------------------ Error handling ------------------------------------------------------------ */
@@ -94,13 +157,21 @@ pub enum AppError {
     // HTTP errors
 
     // 400
-    // Validation {}
+    BadRequest {
+        msg: Option<String>,
+    },
 
-    // 403
+    // 401 - not logged in / invalid credentials
     Unauthorized {
         msg: Option<String>,
     },
 
+    // 403 - logged in (or valid api key) but missing permissions
+    Forbidden {
+        msg: Option<String>,
+    },
+
+    // 404
     NotFound {
         msg: Option<String>,
     },
@@ -122,8 +193,14 @@ impl fmt::Display for AppError {
                 self.status_code().as_u16(),
                 msg.clone().unwrap_or("".to_string()),
             ),
+            AppError::BadRequest { msg, .. } => {
+                write!(f, "Bad Request: {}", msg.clone().unwrap_or("".to_string()))
+            }
             AppError::Unauthorized { msg, .. } => {
                 write!(f, "Unauthorized: {}", msg.clone().unwrap_or("".to_string()))
+            }
+            AppError::Forbidden { msg, .. } => {
+                write!(f, "Forbidden: {}", msg.clone().unwrap_or("".to_string()))
             }
             AppError::NotFound { msg, .. } => {
                 write!(f, "Not Found: {}", msg.clone().unwrap_or("".to_string()))
@@ -143,43 +220,48 @@ impl std::error::Error for AppError {}
 
 impl AppError {
     //------------- Constructor -----------------
-    pub fn internal<T>(msg: impl Into<String>) -> Result<T, Self> {
-        Err(AppError::InternalError {
+    // All constructors return the error itself, use Err(AppError::...) to return it
+
+    pub fn internal(msg: impl Into<String>) -> Self {
+        AppError::InternalError {
             status: Some(StatusCode::INTERNAL_SERVER_ERROR),
             msg: Some(msg.into()),
-        })
+        }
     }
 
-    pub fn db<T>(msg: impl Into<String>) -> Result<T, Self> {
-        Err(AppError::InternalError {
-            status: Some(StatusCode::INTERNAL_SERVER_ERROR),
+    pub fn db(msg: impl Into<String>) -> Self {
+        AppError::DatabaseError {
             msg: Some(msg.into()),
-        })
+        }
     }
 
-    pub fn unauthorized(msg: impl Into<String>) -> Result<(), Self> {
-        Err(AppError::Unauthorized {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        AppError::BadRequest {
             msg: Some(msg.into()),
-        })
+        }
     }
-    pub fn unauthorized2(msg: impl Into<String>) -> Self {
+
+    pub fn unauthorized(msg: impl Into<String>) -> Self {
         AppError::Unauthorized {
             msg: Some(msg.into()),
         }
     }
-    pub fn unauthorized_generic() -> Result<(), Self> {
-        Err(AppError::Unauthorized { msg: None })
-    }
-    pub fn unauthorized_generic2() -> Self {
-        AppError::Unauthorized { msg: None }
+
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        AppError::Forbidden {
+            msg: Some(msg.into()),
+        }
     }
 
-    pub fn not_found(msg: impl Into<String>) -> Result<(), Self> {
-        Err(AppError::NotFound {
-            msg: Some(msg.into()),
-        })
+    /// Missing permissions: Forbidden for authenticated users, Unauthorized for guests (a login might help)
+    pub fn no_permission(authenticated: bool, msg: impl Into<String>) -> Self {
+        match authenticated {
+            true => AppError::forbidden(msg),
+            false => AppError::unauthorized(msg),
+        }
     }
-    pub fn not_found2(msg: impl Into<String>) -> Self {
+
+    pub fn not_found(msg: impl Into<String>) -> Self {
         AppError::NotFound {
             msg: Some(msg.into()),
         }
@@ -206,7 +288,9 @@ impl actix_web::error::ResponseError for AppError {
                 status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
             }
             AppError::DatabaseError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::BadRequest { .. } => StatusCode::BAD_REQUEST,
             AppError::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
+            AppError::Forbidden { .. } => StatusCode::FORBIDDEN,
             AppError::NotFound { .. } => StatusCode::NOT_FOUND,
         }
     }
@@ -214,13 +298,26 @@ impl actix_web::error::ResponseError for AppError {
     fn error_response(&self) -> HttpResponse<BoxBody> {
         let status_code = self.status_code();
 
+        // Central place for logging errors sent to the caller, client errors are expected and only logged as debug
+        if status_code.is_server_error() {
+            tracing::error!("{}", self);
+        } else {
+            tracing::debug!("{}", self);
+        }
+
         // Determine the user-facing message
         let (user_message, fields) = match self {
+            AppError::BadRequest { msg, .. } => {
+                (msg.clone().unwrap_or_else(|| "Bad request".to_string()), None)
+            }
             AppError::Unauthorized { msg, .. } => (
                 msg.clone()
                     .unwrap_or_else(|| "Unauthorized access".to_string()),
                 None,
             ),
+            AppError::Forbidden { msg, .. } => {
+                (msg.clone().unwrap_or_else(|| "Forbidden".to_string()), None)
+            }
             AppError::NotFound { msg, .. } => {
                 (msg.clone().unwrap_or_else(|| "Not found".to_string()), None)
             }
@@ -239,7 +336,6 @@ impl actix_web::error::ResponseError for AppError {
         };
 
         // Build the HttpResponse
-        // TODO check if encoding header is set correctly
         HttpResponse::build(status_code).json(error_json)
     }
 }
@@ -278,16 +374,46 @@ impl From<serde_json::Error> for AppError {
 }
 impl From<anyhow::Error> for AppError {
     fn from(value: anyhow::Error) -> Self {
-        AppError::InternalError {
+        // Keep the original error if an AppError was wrapped
+        value.downcast::<AppError>().unwrap_or_else(|value| AppError::InternalError {
             status: None,
             msg: Some(value.to_string()),
-        }
+        })
     }
 }
-impl Into<HttpResponse> for AppError {
-    fn into(self) -> HttpResponse {
-        self.error_response()
+impl From<AppError> for HttpResponse {
+    fn from(value: AppError) -> Self {
+        value.error_response()
     }
+}
+
+// Create a JSON extractor config that ensures that requests
+pub fn app_json_config() -> JsonConfig {
+    JsonConfig::default().error_handler(|err, _req| {
+        // Too large bodies are answered by actix (413), like the ingest size limit
+        if matches!(err, JsonPayloadError::Overflow { .. } | JsonPayloadError::OverflowKnownLength { .. }) {
+            return err.into();
+        }
+        let response = AppError::bad_request(err.to_string()).error_response();
+        actix_web::error::InternalError::from_response(err, response).into()
+    })
+}
+
+// Path parameters that can't be parsed (e.g. an invalid uuid) are answered with 404 like the actix default,
+// but in the AppError format
+pub fn app_path_config() -> PathConfig {
+    PathConfig::default().error_handler(|err, _req| {
+        let response = AppError::not_found(err.to_string()).error_response();
+        actix_web::error::InternalError::from_response(err, response).into()
+    })
+}
+
+// Query parameters that can't be parsed are answered with 400 like the actix default, but in the AppError format
+pub fn app_query_config() -> QueryConfig {
+    QueryConfig::default().error_handler(|err, _req| {
+        let response = AppError::bad_request(err.to_string()).error_response();
+        actix_web::error::InternalError::from_response(err, response).into()
+    })
 }
 
 /* ------------------------------------------------ General ------------------------------------------------------------ */

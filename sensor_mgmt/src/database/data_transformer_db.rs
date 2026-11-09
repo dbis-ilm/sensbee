@@ -28,19 +28,19 @@ pub async fn list(db: &PgPool) -> anyhow::Result<Vec<DataTransformer>> {
 }
 
 /// Load the complete data transformer entry associated with the given id.
-pub async fn load(id: uuid::Uuid, db: &PgPool) -> anyhow::Result<DataTransformer, AppError> {
+pub async fn load(id: Uuid, db: &PgPool) -> anyhow::Result<DataTransformer, AppError> {
     let res = sqlx::query_as::<_, DataTransformer>("SELECT * FROM data_transformer WHERE id = $1")
         .bind(id)
         .fetch_optional(db)
         .await?;
     if res.is_none() {
-        return Err(AppError::not_found2(format!(
+        return Err(AppError::not_found(format!(
             "data_transformer {} not found",
             id
         )));
     }
 
-    return Ok(res.unwrap());
+    Ok(res.unwrap())
 }
 
 ///
@@ -57,7 +57,7 @@ pub async fn create(
     }
 
     // Create uuid
-    let id = uuid::Uuid::new_v4();
+    let id = Uuid::new_v4();
 
     // insert into db and set foreign key on sensor
     let affected_rows =
@@ -89,9 +89,9 @@ pub async fn update(
     let mut ts = load(id, db).await?;
 
     // A script id references a specific script text.
-    // Therefore each script update generates a new id
-    // NOTE the data transformer service depends on this behaviour
-    let id = uuid::Uuid::new_v4();
+    // Therefore, each script update generates a new id
+    // NOTE the data transformer service depends on this behavior
+    let id = Uuid::new_v4();
 
     // Increase version number
     ts.version = ts.version + 1;
@@ -119,13 +119,13 @@ pub async fn update(
     })
 }
 
-pub async fn delete(id: uuid::Uuid, db: &PgPool) -> anyhow::Result<(), AppError> {
+pub async fn delete(id: Uuid, db: &PgPool) -> anyhow::Result<(), AppError> {
     let rows = sqlx::query("DELETE FROM data_transformer WHERE id=$1")
         .bind(id)
         .execute(db)
         .await?;
     if rows.rows_affected() == 0 {
-        return AppError::not_found(format!("data_transformer with uuid {} does not exist", id));
+        return Err(AppError::not_found(format!("data_transformer with uuid {} does not exist", id)));
     }
 
     // TODO should be part of tx

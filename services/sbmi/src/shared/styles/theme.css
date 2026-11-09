@@ -1,0 +1,118 @@
+:root {
+  --tui-primary: #00747A;
+  --tui-primary-hover: #005F63;
+  --tui-primary-active: #004D50;
+  --tui-primary-disabled: #80B9BC;
+  --bs-primary-rgb: 0,116,122;
+
+  --bs-primary: var(--tui-primary);
+  --bs-accordion-active-color: var(--tui-primary);
+
+  --bs-body-font-family: "Noto Sans Variable", "Noto Sans", sans-serif;
+}
+/* Dark Theme Overrides */
+[data-bs-theme="dark"] {
+  --tui-primary: #00747A;
+  --tui-primary-hover: #005F63;
+  --tui-primary-active: #004D50;
+  --tui-primary-disabled: #80B9BC;
+  --bs-primary-rgb: 0,116,122;
+
+  --bs-primary: var(--tui-primary);
+  --bs-accordion-active-color: var(--tui-primary);
+}
+
+/* Btn Overrides */
+.btn-primary {
+  --bs-btn-color: #fff;
+  --bs-btn-bg: var(--tui-primary);
+  --bs-btn-border-color: var(--tui-primary);
+  --bs-btn-hover-color: #fff;
+  --bs-btn-hover-bg: var(--tui-primary-hover);
+  --bs-btn-hover-border-color: var(--tui-primary-hover);
+  --bs-btn-active-color: #fff;
+  --bs-btn-active-bg: var(--tui-primary-active);
+  --bs-btn-active-border-color: var(--tui-primary-active);
+  --bs-btn-disabled-color: #fff;
+  --bs-btn-disabled-bg: var(--tui-primary-disabled);
+  --bs-btn-disabled-border-color: var(--tui-primary-disabled);
+}
+.btn-outline-primary {
+  --bs-btn-color: var(--tui-primary);
+  --bs-btn-border-color: var(--tui-primary);
+  --bs-btn-hover-bg: var(--tui-primary);
+  --bs-btn-hover-border-color: var(--tui-primary);
+  --bs-btn-active-bg: var(--tui-primary);
+  --bs-btn-active-border-color: var(--tui-primary);
+  --bs-btn-disabled-color: var(--tui-primary);
+  --bs-btn-disabled-border-color: var(--tui-primary-disabled);
+}
+/* Bootstrap's list groups use their own blue for the active item, not --bs-primary */
+.list-group {
+  --bs-list-group-active-bg: var(--tui-primary);
+  --bs-list-group-active-border-color: var(--tui-primary);
+}
+.accordion-button:not(.collapsed) {
+    border: 1px solid var(--tui-primary);
+    border-radius: 0.5rem;
+    padding: 0.3rem;
+}
+
+/* Menus (dropdowns and SelectMenu.vue): less space on the sides than Bootstrap's 1rem, the padding of .form-select */
+.dropdown-menu {
+  --bs-dropdown-item-padding-x: 0.75rem;
+  --bs-dropdown-header-padding-x: 0.75rem;
+}
+
+/* Toasts: Bootstrap's default background is 85% opaque, hard to read over the map */
+.toast {
+  --bs-toast-bg: rgba(var(--bs-body-bg-rgb), 0.95);
+}
+
+/* Map: Leaflet sets its own font (attribution, popups), use the app font instead */
+.leaflet-container {
+  font-family: var(--bs-body-font-family);
+}
+
+/* Map: reset view button, sized like the zoom buttons */
+.leaflet-bar a.sbmi-map-reset {
+  font-size: 16px;
+}
+
+/* Notch and home indicator of phones (viewport-fit=cover in index.html), 0 on other devices: side panels keep clear of
+   the screen edges they touch, toasts of the corner. Only .offcanvas, the sidebar (.offcanvas-lg) does it itself
+   (AppSidebar.vue). */
+.offcanvas {
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.offcanvas.offcanvas-start {
+  padding-left: env(safe-area-inset-left);
+}
+
+.offcanvas.offcanvas-end {
+  padding-right: env(safe-area-inset-right);
+}
+
+.toast-container {
+  margin-right: env(safe-area-inset-right);
+  margin-bottom: env(safe-area-inset-bottom);
+}
+
+/* Touch screens (no mouse): easier to hit, the desktop layout stays compact */
+@media (pointer: coarse) {
+  /* iOS Safari zooms into the page when a field with smaller text gets the focus (e.g. .form-control-sm of the search
+     fields). !important: the small sizes of input groups are more specific. */
+  input.form-control,
+  textarea.form-control,
+  select.form-select {
+    font-size: 1rem !important;
+  }
+
+  /* Small buttons as high as normal ones (about 38px), with the small font */
+  .btn-sm,
+  .btn-group-sm > .btn {
+    --bs-btn-padding-y: 0.4375rem;
+  }
+}

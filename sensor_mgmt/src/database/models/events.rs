@@ -158,18 +158,22 @@ impl EventHandler {
     ///
     fn match_filter(&self, _event: &LogEvent) -> bool {
         // TODO
-        return true;
+        true
     }
 
     ///
     pub async fn handle_event(&self, event: &LogEvent, body: String) -> anyhow::Result<()> {
-        // Check if a transformer is needed
-
-        info!("handlerCfg {:?} and body: {}", self, body);
-
         // check if the log event shall be handeld by this handler
         if !self.match_filter(event) {
             return Ok(());
+        }
+
+        let method = self.method.to_uppercase();
+        if method != "GET" && method != "POST" {
+            anyhow::bail!(
+                "Event handler method must be GET or POST, got '{}'",
+                self.method
+            );
         }
 
         // TODO make this less primitive...
@@ -178,7 +182,7 @@ impl EventHandler {
         info!("Event: {:?}", event);
 
         let client = reqwest::Client::new();
-        if self.method != "GET" {
+        if method != "GET" {
             let res = client
                 .post(self.url.clone())
                 .body(body)
@@ -216,9 +220,9 @@ pub async fn signal_handler_change(db: &PgPool) -> Result<PgQueryResult, sqlx::E
         },
     };
 
-    return sqlx::query("SELECT pg_notify($1, $2)")
+    sqlx::query("SELECT pg_notify($1, $2)")
         .bind(LOG_EVENTS_HANDLER_CHANGED_CHANNEL)
         .bind(serde_json::to_string(&d).unwrap())
         .execute(db)
-        .await;
+        .await
 }

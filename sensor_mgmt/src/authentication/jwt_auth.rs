@@ -27,7 +27,9 @@ impl FromRequest for JwtMiddleware {
                 req.headers()
                     .get(http::header::AUTHORIZATION)
                     // .map(|h| h.to_str().unwrap().split_at(7).1.to_string())
-                    .map(|h| h.to_str().unwrap().to_string())
+                    // Headers with non-visible ASCII chars are handled like a missing header
+                    .and_then(|h| h.to_str().ok())
+                    .map(|h| h.to_string())
                     .or_else(|| {
                         // check query params for 'jwt'
                         match web::Query::<std::collections::HashMap<String, String>>::from_query(
@@ -56,7 +58,7 @@ impl FromRequest for JwtMiddleware {
             Ok(token_details) => token_details,
             Err(err) => {
                 tracing::error!("verify_jwt_token failed with {:?}", err);
-                return ready(Err(AppError::unauthorized2("JWT verify failed").into()));
+                return ready(Err(AppError::unauthorized("JWT verify failed").into()));
             }
         };
 
@@ -66,7 +68,7 @@ impl FromRequest for JwtMiddleware {
 
         let (valid, user_id) = token_cache::has_token(token_id.to_owned());
         if !valid {
-            return ready(Err(AppError::unauthorized2("Invalid JWT").into()));
+            return ready(Err(AppError::unauthorized("Invalid JWT").into()));
         }
 
         // At this point we do not validate the user (if he still exists), this is done in handlers

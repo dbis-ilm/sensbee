@@ -5,8 +5,9 @@ use sensor_mgmt::features::config::{
     database_url, get_host, get_ingest_max_size_kb, get_port, inside_compose_stack,
 };
 use sensor_mgmt::features::event_generation::EventGenerator;
-use sensor_mgmt::features::telemetry::{init_telemetry, stop_telemetry};
+use sensor_mgmt::features::telemetry::init_telemetry;
 use sensor_mgmt::state::{development_setup, init_app_state};
+use sensor_mgmt::utils::{app_json_config, app_path_config, app_query_config};
 use sqlx::postgres::PgPoolOptions;
 use tracing::{error, info};
 use tracing_actix_web::TracingLogger;
@@ -70,7 +71,8 @@ async fn main() -> std::io::Result<()> {
     let host = get_host(&shared_state.cfg);
     let port = get_port(&shared_state.cfg);
 
-    HttpServer::new(move || {
+HttpServer::new(move || {
+        // CORS settings
         let cors = Cors::default()
             .allowed_methods(vec!["GET", "POST", "DELETE"])
             .allowed_headers(vec![
@@ -79,15 +81,23 @@ async fn main() -> std::io::Result<()> {
                 header::ACCEPT,
             ])
             .supports_credentials()
-            .allow_any_origin();
+            .allow_any_origin()
+            // Allow browsers to cache the preflight (OPTIONS) response, instead of sending one before every request
+            .max_age(3600);
+
+        // Backend Server
         App::new()
             .wrap(EventGenerator)
             .wrap(TracingLogger::default())
             .app_data(Data::new(shared_state.clone()))
             .app_data(PayloadConfig::new(get_ingest_max_size_kb(
                 &shared_state.cfg,
-            )))
+            ) * 1024))
+            .app_data(app_json_config())
+            .app_data(app_path_config())
+            .app_data(app_query_config())
             .configure(sensor_mgmt::handler::main_hdl::config)
+            .default_service(actix_web::web::to(sensor_mgmt::handler::main_hdl::route_not_found))
             .wrap(cors)
     })
     .bind((host, port))?

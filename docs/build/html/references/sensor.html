@@ -3,12 +3,12 @@
   <head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
-<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Data Transformer" href="data-transformer.html"><link rel="prev" title="Roles" href="roles.html">
+<link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Sensor Groups" href="sensor-groups.html"><link rel="prev" title="Roles" href="roles.html">
 
-    <!-- Generated with Sphinx 8.2.3 and Furo 2025.09.25 -->
+    <!-- Generated with Sphinx 8.2.3 and Furo 2025.12.19 -->
         <title>Sensors - SensBee - Sensor Database Engine documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
-    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=580074bf" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
     
@@ -219,6 +219,7 @@
 <li class="toctree-l1"><a class="reference internal" href="user.html">User</a></li>
 <li class="toctree-l1"><a class="reference internal" href="roles.html">Roles</a></li>
 <li class="toctree-l1 current current-page"><a class="current reference internal" href="#">Sensors</a></li>
+<li class="toctree-l1"><a class="reference internal" href="sensor-groups.html">Sensor Groups</a></li>
 <li class="toctree-l1"><a class="reference internal" href="data-transformer.html">Data Transformer</a></li>
 <li class="toctree-l1"><a class="reference internal" href="event-system.html">Event System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="arch.html">Architecture</a></li>
@@ -287,11 +288,12 @@ By default, a time column <cite>created_at</cite> is created for each sensor to 
 Each custom column is defined by the following attributes:</p>
 <ul>
 <li><p><cite>name</cite> to identify the data column.</p></li>
-<li><p><cite>data type</cite> (<cite>UNKNOWN</cite>, <cite>INT</cite>, <cite>FLOAT</cite>, <cite>STRING</cite>), which is required for subsequent operations, such as data aggregation.</p></li>
+<li><p><cite>data type</cite> (<cite>INT</cite>, <cite>FLOAT</cite>, <cite>STRING</cite>), which is required for subsequent operations, such as data aggregation.</p></li>
 <li><p><cite>unit</cite> [optional] to specific the unit of measurement for the sensor data. Any custom string may be defined here.</p></li>
 <li><p><cite>data ingestion type</cite> (<cite>LITERAL</cite>, <cite>INCREMENTAL</cite>), which defines, how to provided data values are ingested into the columns.
 For a literal ingestion type, the raw data will be stored directly into the column, while incremental will increase the raw value by the most recent value in the database before storing into the column.
-Incremental columns are especially convenient for sensors that send delta values, such as the entry of a new user (+1) or leave of an existing user (-1).</p>
+Incremental columns are especially convenient for sensors that send delta values, such as the entry of a new user (+1) or leave of an existing user (-1).
+If the <cite>data type</cite> is ‘STRING’ values will be concatenated. Keep in mind that we enforce a strict 255 char max for such values.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>From an architectural point of view, incremental columns will set up a database trigger, that retrieves the most recent values from the table before storing the new data values.</p>
@@ -309,6 +311,42 @@ Incremental columns are especially convenient for sensors that send delta values
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>From an architectural point of view, sensors with a defined Ringbuffer setup a database trigger, that executes after insertion of new data values and removes any outdated values from the column.</p>
+</div>
+</section>
+<section id="sensor-editing">
+<span id="ref-sensor-editing"></span><h2>Sensor Editing<a class="headerlink" href="#sensor-editing" title="Link to this heading">¶</a></h2>
+<p>All parameters of the sensor creation can be changed later on by the sensor owner or an admin.
+The edit request replaces the name, position, description, permissions and storage type of the sensor.
+Please refer to the <a class="reference internal" href="../developer-guide/openapi.html#openapi"><span class="std std-ref">OpenAPI Documentation</span></a> for more information about the parameters and an example request.</p>
+<p><strong>Columns</strong> [optional]</p>
+<p>If omitted, the columns remain unchanged. Otherwise, the given list describes the complete new column layout of the sensor.
+Several changes can be combined in one request, which is applied as a whole or not at all:</p>
+<ul class="simple">
+<li><p>Existing columns are referenced by their current name (<cite>prev_name</cite>). They keep their stored data and may get a new name,
+data type, unit and data ingestion type at the same time.</p></li>
+<li><p>Entries without <cite>prev_name</cite> add new columns. Data that was already stored gets NULL values in these columns.
+This also applies if a new column has the name of a removed one: the data of the removed column is not restored.</p></li>
+<li><p>Existing columns that are not referenced by any entry are deleted together with all their stored data.</p></li>
+<li><p>Columns are matched by name only, their order has no meaning.</p></li>
+</ul>
+<p>Changing the data type converts the stored values of the column:</p>
+<ul class="simple">
+<li><p><cite>INT</cite> to <cite>FLOAT</cite> and any type to <cite>STRING</cite> never change the stored values.</p></li>
+<li><p><cite>FLOAT</cite> to <cite>INT</cite> and <cite>STRING</cite> to <cite>INT</cite> / <cite>FLOAT</cite> may change them: values with decimals are rounded, texts are normalized
+(e.g. “007” becomes 7) and values that can’t be converted at all (e.g. “abc” or values outside the <cite>INT</cite> range) become NULL.
+Such a conversion is rejected if any stored value would change, unless <cite>force_conversion</cite> is set for the column.</p></li>
+</ul>
+<p>Changing the data ingestion type only affects newly ingested data, values that were already stored remain unchanged.</p>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>The columns of grouped sensors are defined by their group and can only be changed via the group
+(see <a class="reference internal" href="sensor-groups.html#ref-sensor-groups"><span class="std std-ref">Sensor Groups</span></a>). The edit request of a grouped sensor must not contain any columns.</p>
+</div>
+<div class="admonition warning">
+<p class="admonition-title">Warning</p>
+<p>Data senders and data transformers have to use the new column names after renaming or removing columns.
+Values for columns that don’t exist (anymore) are not stored, see <a class="reference internal" href="#data-ingestion">Data Ingestion</a>. Likewise, event handlers
+receive the data with the new column names.</p>
 </div>
 </section>
 <section id="api-keys">
@@ -396,12 +434,12 @@ To confirm this purge a specific flag must be provided. Default=false</p>
       <footer>
         
         <div class="related-pages">
-          <a class="next-page" href="data-transformer.html">
+          <a class="next-page" href="sensor-groups.html">
               <div class="page-info">
                 <div class="context">
                   <span>Next</span>
                 </div>
-                <div class="title">Data Transformer</div>
+                <div class="title">Sensor Groups</div>
               </div>
               <svg class="furo-related-icon"><use href="#svg-arrow-right"></use></svg>
             </a>
@@ -448,6 +486,7 @@ To confirm this purge a specific flag must be provided. Default=false</p>
             <ul>
 <li><a class="reference internal" href="#">Sensors</a><ul>
 <li><a class="reference internal" href="#sensor-creation">Sensor Creation</a></li>
+<li><a class="reference internal" href="#sensor-editing">Sensor Editing</a></li>
 <li><a class="reference internal" href="#api-keys">API Keys</a></li>
 <li><a class="reference internal" href="#data-ingestion">Data Ingestion</a></li>
 <li><a class="reference internal" href="#data-retrieval">Data Retrieval</a></li>

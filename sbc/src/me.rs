@@ -1,14 +1,14 @@
-use once_cell::sync::Lazy;
-use serde_json::{json, Value};
-use std::sync::RwLock;
-use std::collections::HashMap;
-use json_to_table::json_to_table;
 use anyhow::anyhow;
+use json_to_table::json_to_table;
+use once_cell::sync::Lazy;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Client;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::RwLock;
 
-use crate::sensor_cmd::get_sensor_info;
 use crate::role_cmd::role_request;
+use crate::sensor_cmd::get_sensor_info;
 
 #[derive(Clone)]
 pub struct Me {
@@ -21,16 +21,17 @@ pub struct Me {
     write_api_keys: HashMap<String, String>,
 }
 
-static ME: Lazy<RwLock<Me>> = 
-    Lazy::new(|| RwLock::new(Me {
+static ME: Lazy<RwLock<Me>> = Lazy::new(|| {
+    RwLock::new(Me {
         url: None,
         jwt_token: None,
-        email: None, 
+        email: None,
         user_id: None,
         roles: HashMap::new(),
         read_api_keys: HashMap::new(),
         write_api_keys: HashMap::new(),
-    } ));
+    })
+});
 
 pub async fn init_me(url: &str, jwt_token: &str, email: &str) -> anyhow::Result<()> {
     let mut me = ME.write().unwrap();
@@ -57,10 +58,12 @@ pub async fn init_me(url: &str, jwt_token: &str, email: &str) -> anyhow::Result<
                 for role in arr {
                     let r_name = role["name"].as_str();
                     let r_id = role["id"].as_str();
-                    (*me).roles.insert(r_name.unwrap().to_string(), r_id.unwrap().to_string());
+                    (*me)
+                        .roles
+                        .insert(r_name.unwrap().to_string(), r_id.unwrap().to_string());
                 }
                 drop(me);
-                return Ok(())
+                return Ok(());
             }
         }
         Err(_) => {
@@ -75,12 +78,11 @@ pub fn get_me_ref() -> std::sync::RwLockReadGuard<'static, Me> {
     ME.read().unwrap()
 }
 
-
 pub fn get_role_id(role: &str) -> Option<String> {
     let me = ME.read().unwrap();
     let res = (*me).roles.get(role);
-    res.cloned()    
-}   
+    res.cloned()
+}
 
 pub async fn get_read_api_key(sensor_id: &str) -> Option<String> {
     let mut me = ME.read().unwrap();
@@ -93,7 +95,6 @@ pub async fn get_read_api_key(sensor_id: &str) -> Option<String> {
     }
     key.cloned()
 }
-
 
 pub async fn get_write_api_key(sensor_id: &str) -> Option<String> {
     let mut me = ME.read().unwrap();
@@ -109,14 +110,21 @@ pub async fn get_write_api_key(sensor_id: &str) -> Option<String> {
 
 async fn fetch_read_api_key(sensor_id: &str) -> anyhow::Result<()> {
     let mut me = ME.write().unwrap();
-    let value = get_sensor_info((*me).url.as_ref().unwrap(), (*me).jwt_token.as_ref().unwrap(), sensor_id).await?;
+    let value = get_sensor_info(
+        (*me).url.as_ref().unwrap(),
+        (*me).jwt_token.as_ref().unwrap(),
+        sensor_id,
+    )
+    .await?;
     let keys = value.as_object().unwrap()["api_keys"].as_array().unwrap();
     for keyv in keys {
         let user_id = (*me).user_id.as_ref().unwrap();
         if keyv["user_id"].as_str().unwrap() == user_id && keyv["operation"] == "READ" {
             let key = keyv["id"].as_str().unwrap();
-            (*me).read_api_keys.insert(sensor_id.to_string(), key.to_string());
-            return Ok(())
+            (*me)
+                .read_api_keys
+                .insert(sensor_id.to_string(), key.to_string());
+            return Ok(());
         }
     }
     Err(anyhow!("Cannot obtain read API key for sensor"))
@@ -124,15 +132,22 @@ async fn fetch_read_api_key(sensor_id: &str) -> anyhow::Result<()> {
 
 async fn fetch_write_api_key(sensor_id: &str) -> anyhow::Result<()> {
     let mut me = ME.write().unwrap();
-    let value = get_sensor_info((*me).url.as_ref().unwrap(), (*me).jwt_token.as_ref().unwrap(), sensor_id).await?;
+    let value = get_sensor_info(
+        (*me).url.as_ref().unwrap(),
+        (*me).jwt_token.as_ref().unwrap(),
+        sensor_id,
+    )
+    .await?;
     let keys = value.as_object().unwrap()["api_keys"].as_array().unwrap();
     for keyv in keys {
         let user_id = (*me).user_id.as_ref().unwrap();
         if keyv["user_id"].as_str().unwrap() == user_id && keyv["operation"] == "WRITE" {
             let key = keyv["id"].as_str().unwrap();
-            (*me).write_api_keys.insert(sensor_id.to_string(), key.to_string());
+            (*me)
+                .write_api_keys
+                .insert(sensor_id.to_string(), key.to_string());
             drop(me);
-            return Ok(())
+            return Ok(());
         }
     }
     Err(anyhow!("Cannot obtain write API key for sensor"))
@@ -140,24 +155,31 @@ async fn fetch_write_api_key(sensor_id: &str) -> anyhow::Result<()> {
 
 fn add_read_api_key(sensor_id: &str, key: &str) {
     let mut me = ME.write().unwrap();
-    (*me).read_api_keys.insert(sensor_id.to_string(), key.to_string());
+    (*me)
+        .read_api_keys
+        .insert(sensor_id.to_string(), key.to_string());
     drop(me);
 }
-
 
 fn add_write_api_key(sensor_id: &str, key: &str) {
     let mut me = ME.write().unwrap();
-    (*me).write_api_keys.insert(sensor_id.to_string(), key.to_string());
+    (*me)
+        .write_api_keys
+        .insert(sensor_id.to_string(), key.to_string());
     drop(me);
 }
 
-
-pub async fn create_api_key(url: &str, jwt_token: &str, sensor_id: &str, operation: &str) -> anyhow::Result<()> {
+pub async fn create_api_key(
+    url: &str,
+    jwt_token: &str,
+    sensor_id: &str,
+    operation: &str,
+) -> anyhow::Result<()> {
     let value = json!({
         "name": "MyKey",
         "operation": operation,
     });
-   let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::new();
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_str("application/json").unwrap(),
@@ -165,7 +187,7 @@ pub async fn create_api_key(url: &str, jwt_token: &str, sensor_id: &str, operati
     headers.insert(AUTHORIZATION, HeaderValue::from_str(jwt_token).unwrap());
     let client = Client::new();
     let res = client
-        .post(format!("{}/api/sensors/{}/api_key/create", url, sensor_id))    
+        .post(format!("{}/api/sensors/{}/api_key/create", url, sensor_id))
         .headers(headers)
         .json(&value)
         .send()
@@ -176,13 +198,16 @@ pub async fn create_api_key(url: &str, jwt_token: &str, sensor_id: &str, operati
         match operation {
             "WRITE" => add_write_api_key(sensor_id, key_id),
             "READ" => add_read_api_key(sensor_id, key_id),
-            _ => return Err(anyhow!("Invalid operation: only READ or WRITE are expected"))
+            _ => {
+                return Err(anyhow!(
+                    "Invalid operation: only READ or WRITE are expected"
+                ))
+            }
         };
-        return Ok(())
+        return Ok(());
     }
     Err(anyhow!("Cannot obtain API key"))
 }
-
 
 async fn user_me_request(url: &str, jwt_token: &str, email: &str) -> anyhow::Result<Value> {
     let mut headers = HeaderMap::new();
@@ -221,8 +246,6 @@ pub async fn user_me(url: &str, jwt_token: &str) -> anyhow::Result<()> {
             println!("{}", table);
             Ok(())
         }
-        Err(msg) => {
-            return Err(msg)
-        }
+        Err(msg) => return Err(msg),
     }
 }

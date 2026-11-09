@@ -5,10 +5,10 @@
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="OpenAPI Documentation" href="openapi.html"><link rel="prev" title="Production deployment" href="../user-guide/deployment.html">
 
-    <!-- Generated with Sphinx 8.2.3 and Furo 2025.09.25 -->
+    <!-- Generated with Sphinx 8.2.3 and Furo 2025.12.19 -->
         <title>Docker Compose Setup - SensBee - Sensor Database Engine documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
-    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=580074bf" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
     
@@ -219,6 +219,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../references/user.html">User</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/roles.html">Roles</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/sensor.html">Sensors</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references/sensor-groups.html">Sensor Groups</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/data-transformer.html">Data Transformer</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/event-system.html">Event System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/arch.html">Architecture</a></li>
@@ -274,13 +275,21 @@ For a more detailed look into all available services consult the <a class="refer
 </div>
 <p>The compose setup exposes the PostgreSQL connection port. The <code class="docutils literal notranslate"><span class="pre">.env</span></code> file provides a local connection string, allowing any cargo command to use the DB connection.
 When SensBee first connects to the database, it automatically sets up all necessary tables and runs all migrations.</p>
-<div class="admonition note">
-<p class="admonition-title">Note</p>
-<p>If you dont want to use a local instance of sensbee add <code class="docutils literal notranslate"><span class="pre">--profile</span> <span class="pre">full</span></code> to the compose commands. This will compile a sensbee instance from your local code and add it to the stack.</p>
-</div>
-<p>To stop and remove the containers, use:</p>
+<p>To start the local sensbee instance use:</p>
 <div class="literal-block-wrapper docutils container" id="id2">
 <div class="code-block-caption"><span class="caption-text">Inside the project root:</span><a class="headerlink" href="#id2" title="Link to this code">¶</a></div>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cargo<span class="w"> </span>run<span class="w"> </span>--bin<span class="w"> </span>sb_srv
+</pre></div>
+</div>
+</div>
+<p>This command starts a local instance that connects to the previously started containers on their exposed ports on the localhost interface.</p>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>If you dont want to use a local instance of sensbee add <code class="docutils literal notranslate"><span class="pre">--profile</span> <span class="pre">full</span></code> to the compose commands. This will compile a sensbee instance from your local code and compose it into the stack.</p>
+</div>
+<p>To stop and remove the containers, use:</p>
+<div class="literal-block-wrapper docutils container" id="id3">
+<div class="code-block-caption"><span class="caption-text">Inside the project root:</span><a class="headerlink" href="#id3" title="Link to this code">¶</a></div>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>docker<span class="w"> </span>compose<span class="w"> </span>down
 </pre></div>
 </div>

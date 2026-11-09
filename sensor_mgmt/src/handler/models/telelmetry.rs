@@ -49,7 +49,7 @@ impl Extractor for PropagationContext {
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct OTelData {
-    // As long as the span stuff doesnt work reliably we use this
+    // As long as the span stuff doesn't work reliably we use this
     // pub correlation_id: Ulid, NOTE its part of the context now
     pub context: PropagationContext,
 }

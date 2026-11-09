@@ -3,10 +3,11 @@ use crate::database::data_transformer_db::{self};
 use crate::features::config::as_compose_service;
 use crate::{
     database::models::sensor::FullSensorInfo, handler::models::requests::SensorDataIngestEntry,
-    state::AppState,
+    state::AppState, utils::AppError,
 };
 use anyhow::anyhow;
 use futures_util::{sink::SinkExt, StreamExt};
+use rand::random;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use sqlx::PgPool;
@@ -42,18 +43,21 @@ pub async fn transform(
             debug!("using transformer before ingest");
             Span::current().context().with_value(transformer_id);
 
-            let res = get_transformed_data(
-                &transformer_id,
-                String::from_utf8(data.to_vec())?,
-                &state.data_transform,
-            )
-            .await?;
+            let input = String::from_utf8(data.to_vec())
+                .map_err(|err| AppError::bad_request(format!("Data is not valid UTF-8: {}", err)))?;
 
-            return Ok(serde_json::from_slice::<Vec<SensorDataIngestEntry>>(&res)?);
+            let res = get_transformed_data(&transformer_id, input, &state.data_transform)
+                .await
+                .map_err(|err| anyhow!("data transform failed with: {}", err))?;
+
+            // Invalid output of the transformer script is not the caller's fault
+            return Ok(serde_json::from_slice::<Vec<SensorDataIngestEntry>>(&res)
+                .map_err(|err| anyhow!("data transform returned invalid data: {}", err))?);
         }
         None => {
             debug!("No inbound transformer found");
-            Ok(serde_json::from_slice::<Vec<SensorDataIngestEntry>>(&data)?)
+            Ok(serde_json::from_slice::<Vec<SensorDataIngestEntry>>(&data)
+                .map_err(|err| AppError::bad_request(format!("Invalid data: {}", err)))?)
         }
     }
 }
@@ -97,7 +101,6 @@ pub async fn get_transformed_data(
 pub struct TransformService {
     // channel to send DataTransform jobs to the task
     tx: mpsc::Sender<TransformServiceRequest>,
-
     // Stats for this service that may be viewed by external tools
     stats: Stats,
 }
@@ -110,10 +113,12 @@ type TransformServiceResponse = anyhow::Result<bytes::Bytes>;
 /// Interal struct to be used when a request for the websocket task should send a request to the transform service.
 /// Includes a responder oneshot channel where the result will be sent to.
 pub struct TransformServiceRequest {
-    pub(crate) script_id: Uuid,
-    pub(crate) data: String,
+    // Reference to the script thats used for the data transformation
+    script_id: Uuid,
+    // The input to the data transformation
+    data: String,
     // Channel where the response should be send to
-    pub(crate) responder: oneshot::Sender<TransformServiceResponse>,
+    responder: oneshot::Sender<TransformServiceResponse>,
 }
 
 // ----
@@ -175,6 +180,8 @@ enum ReqType {
 /// Represents a package sent to or recieved from the transform service on the WebSocket connection.
 #[derive(Debug, Deserialize, Serialize)]
 struct TSRequestBase {
+    // A unique per-request identifier used to correlate responses back to their originating request
+    id: u64,
     // The uuid of the script that shall be used
     script_id: uuid::Uuid,
     // The type of this message
@@ -199,9 +206,8 @@ async fn websocket_task(
     let mut ws_stream: Option<WebSocketStream<MaybeTlsStream<TcpStream>>> = None;
 
     // NOTE there is propably something better suited for the task
-    // Used to store the request_id <-> responder channel relation
-    let mut responder_map: HashMap<uuid::Uuid, oneshot::Sender<TransformServiceResponse>> =
-        HashMap::new();
+    // Used to store the request.id <-> responder channel relation
+    let mut responder_map: HashMap<u64, oneshot::Sender<TransformServiceResponse>> = HashMap::new();
 
     let mut reconnect_delay = 1;
 
@@ -264,8 +270,11 @@ async fn websocket_task(
 
                     debug!("[DTS] recieved TransformServiceRequest");
 
+                    let req_id: u64 = random::<u64>() & ((1u64 << 53) - 1); // JS int is float so max usable is 53bits.
+
                     // Create a transform service request
                     let tsr = serde_json::to_string(&TSRequestBase{
+                        id: req_id,
                         req_type: ReqType::Request,
                         script_id: msg.script_id,
                         data: msg.data,
@@ -287,9 +296,9 @@ async fn websocket_task(
                     }
 
                     // Store responder channel for newly created request
-                    responder_map.insert(msg.script_id, msg.responder);
+                    responder_map.insert(req_id, msg.responder);
 
-                    debug!("[DTS] TransformServiceRequest {} sent to transform_service", msg.script_id);
+                    debug!("[DTS] TransformServiceRequest id={} script={} sent to transform_service", req_id, msg.script_id);
 
                     stats.incr_req();
                 },
@@ -310,9 +319,9 @@ async fn websocket_task(
                             match req.req_type {
                                 // Any error that has happened in the transform service
                                 ReqType::Error =>  {
-                                    match responder_map.remove(&req.script_id) {
+                                    match responder_map.remove(&req.id) {
                                         None => {
-                                            error!("[DTS] recieved an error with an invalid req.id: {:?}", req);
+                                            error!("[DTS] recieved an error with an unknown req.id: {:?}", req);
                                         },
                                         Some(resp) => {
                                             let res = resp.send(Err(anyhow!("transform service error: '{}'", req.data)));
@@ -324,9 +333,9 @@ async fn websocket_task(
                                 },
                                 ReqType::Request => {
                                     // A transform request has been fullfilled
-                                    match responder_map.remove(&req.script_id) {
+                                    match responder_map.remove(&req.id) {
                                         None => {
-                                            error!("[DTS] recieved a request with an invalid req.id: {:?}", req);
+                                            error!("[DTS] recieved a request with an unknown req.id: {:?}", req);
                                         },
                                         Some(resp) => {
                                             let res = resp.send(Ok(req.data.into()));
@@ -350,6 +359,7 @@ async fn websocket_task(
                                     };
 
                                     let s = serde_json::to_string(&TSRequestBase{
+                                        id: req.id,
                                         script_id: req.script_id,
                                         req_type: ReqType::SendScript,
                                         data: resp.script,
@@ -434,76 +444,81 @@ pub fn start_websocket_task(pool: PgPool) -> TransformService {
 
 #[cfg(test)]
 mod tests {
-    use actix_http::{Method, StatusCode};
+    use crate::database::models::db_structs::DBOperation;
+    use crate::database::models::sensor::ColumnType;
+    use crate::handler::models::requests::SensorDataIngestEntry;
+    use crate::test::auth::tests::login;
+    use crate::test::sensors::tests::{create_test_api_keys, TestSensorNew, TestSensors};
+    use crate::test::users::tests::JOHN;
+    use crate::test::utils::tests::{create_test_app, execute_request, sensor_variant_tests};
+    use actix_http::{Method, Request, StatusCode};
     use serde_json::json;
     use sqlx::PgPool;
     use std::{str::FromStr, time::Instant};
+    use actix_http::body::BoxBody;
+    use actix_web::dev::{Service, ServiceResponse};
     use uuid::Uuid;
+    use crate::state::AppState;
 
-    use crate::{
-        database::models::db_structs::DBOperation,
-        handler::models::requests::SensorDataIngestEntry,
-        test_utils::tests::{
-            create_test_api_keys, create_test_app, create_test_sensors, execute_request, john,
-            login,
-        },
-    };
+    pub fn working_transform_script(target_sensor: &TestSensorNew) -> serde_json::Value {
+        let return_fields: Vec<String> = target_sensor
+            .columns
+            .iter()
+            .map(|col| {
+                let parse = match col.val_type {
+                    ColumnType::INT => {
+                        format!("'{}': parseInt(inputData[\"{}\"])", col.name, col.name)
+                    }
+                    ColumnType::FLOAT => {
+                        format!("'{}': parseFloat(inputData[\"{}\"])", col.name, col.name)
+                    }
+                    ColumnType::STRING => {
+                        format!("'{}': inputData[\"{}\"]", col.name, col.name)
+                    }
+                };
+                parse
+            })
+            .collect();
 
-    pub fn working_transform_script() -> serde_json::Value {
-        return json!({
-        "name":"A working test script",
-        "script":"
-            let inputData = data[0];
-            let col1 = parseInt(inputData.col1);
-            let col2 = parseFloat(inputData.col2);
+        let script = format!(
+            "let inputData = data[0];\nreturn [{{{}}}];",
+            return_fields.join(", ")
+        );
 
-            return [{'col1': col1, 'col2':col2,'col3':inputData.col3}];
-    "});
+        json!({
+            "name": "A working test script",
+            "script": script
+        })
     }
 
-    #[sqlx::test(
-        migrations = "../migrations",
-        fixtures(
-            "../handler/fixtures/users.sql",
-            "../handler/fixtures/roles.sql",
-            "../handler/fixtures/user_roles.sql"
-        )
-    )]
-    async fn test_data_ingest_transform_service(pool: PgPool) {
-        let (app, state) = create_test_app(pool).await;
-        let test_sens = create_test_sensors(&state).await;
+    sensor_variant_tests!(
+        test_data_ingest_transform_service, test_data_ingest_transform_service_grouped => test_data_ingest_transform_service_body,
+        fixtures("../handler/fixtures/users.sql", "../handler/fixtures/roles.sql", "../handler/fixtures/user_roles.sql")
+    );
+
+    async fn test_data_ingest_transform_service_body(app: impl Service<Request, Response=ServiceResponse<BoxBody>, Error=actix_web::Error>,
+                                                     state: AppState, test_sens: TestSensors) {
         let test_keys = create_test_api_keys(&state).await;
 
-        let token = login(&john(), &state).await;
+        let token = login(&JOHN, &state).await;
 
-        let target_sensor_own = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor")
-            .unwrap();
         let api_key_write = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_own.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.johns_sensor.id
                     && k.operation == DBOperation::WRITE
             })
             .unwrap()
             .id;
 
         // --- Ingest some data -- should work ---
-
-        let data_entry = SensorDataIngestEntry::from_json(
-            json!({
-                "col1": 42,
-                "col2": 56.789,
-                "col3": "Hello",
-            }),
-            None,
-        );
+        let dummy_data = test_sens.johns_sensor.generate_valid_sensor_data();
+        let data_entry = SensorDataIngestEntry::from_json(dummy_data, None);
         let _ = execute_request(
             &format!(
                 "/api/sensors/{}/data/ingest?key={}",
-                target_sensor_own.1, api_key_write
+                test_sens.johns_sensor.id, api_key_write
             ),
             Method::POST,
             None,
@@ -516,7 +531,8 @@ mod tests {
 
         // --- Set transform script -- should work ---
         // Step 1: Create data_transformer
-        let p = working_transform_script();
+        let p = working_transform_script(&test_sens.johns_sensor);
+        log::info!("script: {} ", p);
         let dt_id_resp = execute_request(
             &format!("/api/data_transformer/create"),
             Method::POST,
@@ -530,7 +546,7 @@ mod tests {
         let dt_id = Uuid::from_str(dt_id_resp.get("uuid").unwrap().as_str().unwrap()).unwrap();
         // Step 2: set inbound chain
         let _ = execute_request(
-            &format!("/api/sensors/{}/data_chain/set", target_sensor_own.1),
+            &format!("/api/sensors/{}/data_chain/set", test_sens.johns_sensor.id),
             Method::POST,
             None,
             Some(json!({"chain": {"inbound":dt_id}})),
@@ -543,17 +559,15 @@ mod tests {
         // --- this ingest should now use the transform -- should work ---
 
         let data_entry = SensorDataIngestEntry::from_json(
-            json!({
-                "col1": "42",
-                "col2": "56.789",
-                "col3": "Hello",
-            }),
+            test_sens
+                .johns_sensor
+                .generate_sensor_data(Some(json!("42")), None, None),
             None,
         );
         let _ = execute_request(
             &format!(
                 "/api/sensors/{}/data/ingest?key={}",
-                target_sensor_own.1, api_key_write
+                test_sens.johns_sensor.id, api_key_write
             ),
             Method::POST,
             None,
@@ -577,30 +591,22 @@ mod tests {
         // TODO
     }
 
-    #[sqlx::test(
-        migrations = "../migrations",
-        fixtures(
-            "../handler/fixtures/users.sql",
-            "../handler/fixtures/roles.sql",
-            "../handler/fixtures/user_roles.sql"
-        )
-    )]
-    async fn test_data_ingest_transform_service_bench(pool: PgPool) {
-        let (app, state) = create_test_app(pool).await;
-        let test_sens = create_test_sensors(&state).await;
+    sensor_variant_tests!(
+        test_data_ingest_transform_service_bench, test_data_ingest_transform_service_bench_grouped => test_data_ingest_transform_service_bench_body,
+        fixtures("../handler/fixtures/users.sql", "../handler/fixtures/roles.sql", "../handler/fixtures/user_roles.sql")
+    );
+
+    async fn test_data_ingest_transform_service_bench_body(app: impl Service<Request, Response=ServiceResponse<BoxBody>, Error=actix_web::Error>,
+                                                           state: AppState, test_sens: TestSensors) {
         let test_keys = create_test_api_keys(&state).await;
 
-        let token = login(&john(), &state).await;
+        let token = login(&JOHN, &state).await;
 
-        let target_sensor_own = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor")
-            .unwrap();
         let api_key_write = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_own.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.johns_sensor.id
                     && k.operation == DBOperation::WRITE
             })
             .unwrap()
@@ -609,17 +615,13 @@ mod tests {
         // --- ingest some data which should work
 
         let data_entry = SensorDataIngestEntry::from_json(
-            json!({
-                "col1": 42,
-                "col2": 56.789,
-                "col3": "Hello",
-            }),
+            test_sens.johns_sensor.generate_valid_sensor_data(),
             None,
         );
         let _ = execute_request(
             &format!(
                 "/api/sensors/{}/data/ingest?key={}",
-                target_sensor_own.1, api_key_write
+                test_sens.johns_sensor.id, api_key_write
             ),
             Method::POST,
             None,
@@ -634,13 +636,15 @@ mod tests {
 
         let runs = 1000;
         let mut sum: u128 = 0;
-        for _ in 0..runs {
+        for i in 0..runs {
             let now = Instant::now();
+
+            println!("{i} ");
 
             let _ = execute_request(
                 &format!(
                     "/api/sensors/{}/data/ingest?key={}",
-                    target_sensor_own.1, api_key_write
+                    test_sens.johns_sensor.id, api_key_write
                 ),
                 Method::POST,
                 None,
@@ -657,7 +661,7 @@ mod tests {
 
         // --- Set transform script
         // Step 1: Create data_transformer
-        let p = working_transform_script();
+        let p = working_transform_script(&test_sens.johns_sensor);
         let dt_id_resp = execute_request(
             &format!("/api/data_transformer/create"),
             Method::POST,
@@ -671,7 +675,7 @@ mod tests {
         let dt_id = Uuid::from_str(dt_id_resp.get("uuid").unwrap().as_str().unwrap()).unwrap();
         // Step 2: set inbound chain
         let _ = execute_request(
-            &format!("/api/sensors/{}/data_chain/set", target_sensor_own.1),
+            &format!("/api/sensors/{}/data_chain/set", test_sens.johns_sensor.id),
             Method::POST,
             None,
             Some(json!({"chain": {"inbound":dt_id}})),
@@ -684,17 +688,15 @@ mod tests {
         // this ingest should now use the transform
 
         let data_entry = SensorDataIngestEntry::from_json(
-            json!({
-                "col1": "42",
-                "col2": "56.789",
-                "col3": "Hello",
-            }),
+            test_sens
+                .johns_sensor
+                .generate_sensor_data(Some(json!("42")), None, None),
             None,
         );
         let _ = execute_request(
             &format!(
                 "/api/sensors/{}/data/ingest?key={}",
-                target_sensor_own.1, api_key_write
+                test_sens.johns_sensor.id, api_key_write
             ),
             Method::POST,
             None,
@@ -708,11 +710,9 @@ mod tests {
         // now we check the average runtime
 
         let data_entry = SensorDataIngestEntry::from_json(
-            json!({
-                "col1": "42",
-                "col2": "56.789",
-                "col3": "Hello",
-            }),
+            test_sens
+                .johns_sensor
+                .generate_sensor_data(Some(json!("42")), None, None),
             None,
         );
         let mut sum: u128 = 0;
@@ -722,7 +722,7 @@ mod tests {
             let _ = execute_request(
                 &format!(
                     "/api/sensors/{}/data/ingest?key={}",
-                    target_sensor_own.1, api_key_write
+                    test_sens.johns_sensor.id, api_key_write
                 ),
                 Method::POST,
                 None,

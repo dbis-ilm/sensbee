@@ -5,10 +5,10 @@
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Docker Compose Setup" href="../developer-guide/docker.html"><link rel="prev" title="Tutorial" href="tutorial.html">
 
-    <!-- Generated with Sphinx 8.2.3 and Furo 2025.09.25 -->
+    <!-- Generated with Sphinx 8.2.3 and Furo 2025.12.19 -->
         <title>Production deployment - SensBee - Sensor Database Engine documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
-    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=580074bf" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
     
@@ -219,6 +219,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../references/user.html">User</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/roles.html">Roles</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/sensor.html">Sensors</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references/sensor-groups.html">Sensor Groups</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/data-transformer.html">Data Transformer</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/event-system.html">Event System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/arch.html">Architecture</a></li>
@@ -263,26 +264,32 @@
           <section id="production-deployment">
 <span id="deployment"></span><h1>Production deployment<a class="headerlink" href="#production-deployment" title="Link to this heading">¶</a></h1>
 <p>Some considerations for deployments.</p>
+<section id="config-values">
+<h2>Config values<a class="headerlink" href="#config-values" title="Link to this heading">¶</a></h2>
+<p>To ease development we set <cite>default_verified</cite> to be <cite>true</cite> by default.
+This might not be desirable for production deployments so keep in mind to turn it off by setting it to <cite>false</cite>.</p>
+</section>
 <section id="generate-jwt-keypair">
 <h2>Generate JWT keypair<a class="headerlink" href="#generate-jwt-keypair" title="Link to this heading">¶</a></h2>
 <p>The production compose file expects a key pair to be present in the configuration directory.</p>
 <p>An example generation command using the <cite>openssl</cite> command:</p>
-<p>Now place the two <cite>.pem`</cite> files into <cite>config/jwt/</cite>. During startup the log should indicate that custom keys are used.</p>
+<p>Now place the two <cite>.pem</cite> files into <cite>config/jwt/</cite>. During startup the log should indicate that custom keys are used.</p>
 </section>
 <section id="set-url-in-sbmi">
 <h2>Set URL in SBMI<a class="headerlink" href="#set-url-in-sbmi" title="Link to this heading">¶</a></h2>
-<p>Under services/sbmi/static/js/config.js you must set the correct URL for where to access sensbee.</p>
-<p>Keep in mind that compose mounts the files from the filesystem. So the access rights are the same as on the host.</p>
+<p>In <cite>services/sbmi/public/config.json</cite> you must set <cite>apiUrl</cite> to the URL where the browser can reach sensbee.</p>
+<p>Compose mounts this file into the container, so changes apply after a page reload without a rebuild.
+Keep in mind that the access rights are the same as on the host.</p>
 </section>
 <section id="reverse-proxy">
 <h2>Reverse proxy<a class="headerlink" href="#reverse-proxy" title="Link to this heading">¶</a></h2>
 <p>Deployments should always combine the compose stack with a reverse proxy.
-Exposing the stack as is should not be done!</p>
+Exposing the stack as is not supported!</p>
 <p>The following ports should be forwareded by your reverse proxy:
 SensBee HTTP
 SBMI HTTP (and WebSocket upgrade)
 Mosquitto TCP Ports</p>
-<p>Consult the compose file for more details.</p>
+<p>Consult the production compose file for more details.</p>
 </section>
 </section>
 
@@ -342,6 +349,7 @@ Mosquitto TCP Ports</p>
           <div class="toc-tree">
             <ul>
 <li><a class="reference internal" href="#">Production deployment</a><ul>
+<li><a class="reference internal" href="#config-values">Config values</a></li>
 <li><a class="reference internal" href="#generate-jwt-keypair">Generate JWT keypair</a></li>
 <li><a class="reference internal" href="#set-url-in-sbmi">Set URL in SBMI</a></li>
 <li><a class="reference internal" href="#reverse-proxy">Reverse proxy</a></li>

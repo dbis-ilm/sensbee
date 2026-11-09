@@ -61,6 +61,7 @@ A quick start guide is available. For more in depth explanations consult the tut
    references/user
    references/roles
    references/sensor
+   references/sensor-groups
    references/data-transformer
    references/event-system
    references/arch

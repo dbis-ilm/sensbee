@@ -1,18 +1,11 @@
-use crate::authentication::jwt_auth;
-use crate::database::models::events::LOG_EVENTS_GENERAL_CHANNEL;
+use crate::authentication::{jwt_auth, token_cache};
+use crate::database::sensor_events_db::get_sensor_event_history;
 use crate::features::user_sens_perm::UserSensorPerm;
 use crate::handler::policy;
 use crate::state::AppState;
-use crate::{
-    database::{
-        sensor_events_db::{get_general_event_history, get_sensor_event_history},
-        user_db,
-    },
-    utils::AppError,
-};
 use actix_web::web;
 use actix_web::{web::Data, Error, HttpRequest, HttpResponse};
-use actix_ws::AggregatedMessage;
+use actix_ws::{AggregatedMessage, CloseCode, CloseReason, ProtocolError};
 use futures_util::StreamExt as _;
 use log::error;
 use serde::Deserialize;
@@ -27,26 +20,60 @@ use uuid::Uuid;
 // https://github.com/actix/examples/blob/master/websockets/chat-actorless/src/main.rs
 
 /// Handler that opens a WebSocket connection to which all Events will be relayed
-/// User must be authenticated admin!
+/// User must be logged in, subscribing on a sensor requires read permission on it.
+///
+/// Close codes sent to the client:
+/// - 1008 (Policy): not logged in, or the token became invalid while connected. Reconnecting won't help.
+/// - 1011 (Error): server side failure (event listener). The client may reconnect.
+/// - 1002 (Protocol) / 1009 (Size): invalid or too large frames from the client.
 pub async fn stream_handler(
     req: HttpRequest,
     stream: web::Payload,
-    state: web::Data<AppState>,
-    jwt: jwt_auth::JwtMiddleware,
+    data: Data<AppState>,
+    jwt: Result<jwt_auth::JwtMiddleware, Error>,
 ) -> Result<HttpResponse, Error> {
-    // Enforce login
-    if jwt.user_id.is_none() {
-        AppError::unauthorized_generic()?
+    // An invalid or expired token already fails the extractor, it is handled like a missing one
+    let (user_id, token_id) = match jwt {
+        Ok(jwt_auth::JwtMiddleware {
+            user_id: Some(user_id),
+            token_id: Some(token_id),
+        }) => (user_id, token_id),
+        _ => return close_unauthorized(&req, stream),
+    };
+
+    if policy::require_login(Some(user_id), &data).await.is_err() {
+        return close_unauthorized(&req, stream);
     }
 
     let (res, session, stream) = actix_ws::handle(&req, stream)?;
 
-    tokio::task::spawn_local(ws_handler(session, stream, state, jwt.user_id.unwrap()));
+    tokio::task::spawn_local(ws_handler(session, stream, data, user_id, token_id));
 
     Ok(res)
 }
 
-/// How often heartbeat pings are sent
+/// Browsers hide the status of a failed handshake, so a 401 can't be told apart from an unreachable server.
+/// Instead, the connection is opened and closed right away, with a close code (1008) the client can read.
+fn close_unauthorized(req: &HttpRequest, stream: web::Payload) -> Result<HttpResponse, Error> {
+    let (res, session, msg_stream) = actix_ws::handle(req, stream)?;
+
+    tokio::task::spawn_local(async move {
+        let _ = session.close(Some(unauthorized())).await;
+        drop(msg_stream);
+    });
+
+    Ok(res)
+}
+
+fn unauthorized() -> CloseReason {
+    (CloseCode::Policy, "unauthorized").into()
+}
+
+fn listener_failed() -> CloseReason {
+    (CloseCode::Error, "event listener failed").into()
+}
+
+/// How often heartbeat pings are sent, the token is checked as well
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// How long before lack of client response causes a timeout
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,6 +81,14 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Deserialize)]
 struct SocketMessage {
     sensor: Uuid,
+}
+
+/// Why the connection has to end
+enum WsError {
+    /// Sending failed, the client is gone and nothing can be sent anymore
+    ClientGone,
+    /// The connection is closed with this reason
+    Close(CloseReason),
 }
 
 /* ------------------------------------------------ WS handler ------------------------------------------------------------ */
@@ -64,132 +99,197 @@ async fn ws_handler(
     msg_stream: actix_ws::MessageStream,
     state: Data<AppState>,
     user_id: Uuid,
+    token_id: Uuid,
 ) {
     log::debug!("[WS] connected");
 
-    let mut subs: HashSet<String> = HashSet::new();
+    let mut subs: HashSet<Uuid> = HashSet::new();
 
-    // TOOD ??
     let mut msg_stream = msg_stream
         .max_frame_size(128 * 1024)
         .aggregate_continuations()
         .max_continuation_size(2 * 1024 * 1024);
 
-    let user = user_db::get_user_by_id(user_id, &state).await.unwrap();
-    let admin = user_db::is_admin_user(user_id, &state).await;
-
-    // Open a listener on the DB to recieve all log_events
-    let mut listener = PgListener::connect_with(&state.db).await.unwrap();
+    // Open a listener on the DB to receive all log_events
+    let mut listener = match PgListener::connect_with(&state.db).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            error!("[WS] PgListener::connect_with failed with: {}", err);
+            let _ = session
+                .close(Some((CloseCode::Error, "event listener unavailable").into()))
+                .await;
+            return;
+        }
+    };
 
     // Connection keep alive
     let mut last_heartbeat = Instant::now();
     let mut interval = interval(HEARTBEAT_INTERVAL);
 
     // loop to recv/send on the websocket
-    let close_reason = loop {
+    let result: Result<(), WsError> = 'ws: loop {
         tokio::select! {
-            Some(Ok(msg)) = msg_stream.next() => {
+            msg = msg_stream.next() => {
+                let msg = match msg {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(err)) => break 'ws Err(protocol_error(err)),
+                    // Stream ended without a close frame
+                    None => break 'ws Err(WsError::ClientGone),
+                };
 
                 match msg {
                     AggregatedMessage::Ping(bytes) => {
                         last_heartbeat = Instant::now();
-                        session.pong(&bytes).await.unwrap();
+                        if session.pong(&bytes).await.is_err() {
+                            break 'ws Err(WsError::ClientGone);
+                        }
                     }
                     AggregatedMessage::Pong(_) => {
                         last_heartbeat = Instant::now();
                     }
 
                     AggregatedMessage::Text(text) => {
-                        match serde_json::from_str::<SocketMessage>(&text) {
-                            Ok(r) => {
-
-                                // check sensor permissions
-                                let perm_check = policy::require_sensor_permission(Some(user.id), r.sensor, UserSensorPerm::Read,  &state).await;
-                                if perm_check.is_some() {
-                                    return;
-                                }
-
-                                let channel = format!("sensor/{}", r.sensor);
-                                let sensor_str = r.sensor.to_string();
-
-                                // Check if we are already subscribed on the sensor channel
-                                if subs.get(&sensor_str).is_some() {
-
-                                    listener.unlisten(&channel).await.unwrap();
-
-                                    subs.remove(&sensor_str);
-                                    log::info!("subs updated {:?}", subs);
-                                } else {
-                                    // Listen to sensor channel
-                                    listener.listen(&channel).await.unwrap();
-
-                                    // Gather historical data and send it as well
-                                    match get_sensor_event_history(10,state.db.clone(),r.sensor).await {
-                                        Ok(past_events) => {
-                                            for event in past_events {
-                                                session.text(serde_json::to_string(&event.data).unwrap()).await.unwrap();
-                                            }
-                                        },
-                                        Err(err) => error!(" get_sensor_event_history failed with: {}", err),
-                                    }
-
-                                    subs.insert(sensor_str);
-                                    log::info!("Subs updated {:?}", subs);
-                                }
-                            },
-                            Err(err) => {
-                                error!("failed to deserliazie with {}", err);
-                                if admin {
-                                    // TODO this should be optionally invoked by the user after connection
-                                    listener.listen(LOG_EVENTS_GENERAL_CHANNEL).await.unwrap();
-
-                                    // Send general history data
-                                    match get_general_event_history(state.db.clone()).await {
-                                        Ok(past_events) => {
-                                            for event in past_events {
-                                                session.text(serde_json::to_string(&event.data).unwrap()).await.unwrap();
-                                            }
-                                        },
-                                        Err(err) => error!(" get_sensor_event_history failed with: {}", err),
-                                    }
-                                }
-                            },
-                        };
+                        if let Err(err) = toggle_subscription(&text, &mut subs, &mut listener, &mut session, &state, user_id).await {
+                            break 'ws Err(err);
+                        }
                     }
 
                     AggregatedMessage::Binary(_bin) => {
-                        log::warn!("unexpected binary message");
+                        log::warn!("[WS] unexpected binary message");
                     }
 
-                    AggregatedMessage::Close(reason) => break reason,
+                    // Answered with the same reason below
+                    AggregatedMessage::Close(reason) => break 'ws match reason {
+                        Some(reason) => Err(WsError::Close(reason)),
+                        None => Ok(()),
+                    },
                 }
             }
 
             event = listener.recv() => {
                 match event {
                     Ok(not) => {
-                        session.text(not.payload()).await.unwrap();
+                        if session.text(not.payload()).await.is_err() {
+                            break 'ws Err(WsError::ClientGone);
+                        }
                     },
-                    Err(err) => error!("[WS] listener.recv(): {:?}", err),
+                    Err(err) => {
+                        // recv() already tried to reconnect, so the client has to open a new connection
+                        error!("[WS] listener.recv(): {:?}", err);
+                        break 'ws Err(WsError::Close(listener_failed()));
+                    },
                 }
-
             }
 
             _ = interval.tick() => {
                 if Instant::now().duration_since(last_heartbeat) > CLIENT_TIMEOUT {
-                    break None;
+                    log::debug!("[WS] client timed out");
+                    break 'ws Err(WsError::ClientGone);
                 }
-                let _ = session.ping(b"").await;
-            }
-
-            else => {
-                break None;
+                // Logged out or expired while connected
+                if !token_cache::is_token_valid(token_id) {
+                    break 'ws Err(WsError::Close(unauthorized()));
+                }
+                if session.ping(b"").await.is_err() {
+                    break 'ws Err(WsError::ClientGone);
+                }
             }
         }
     };
 
     // attempt to close connection gracefully
-    let _ = session.close(close_reason).await;
+    match result {
+        Ok(()) => {
+            let _ = session.close(None).await;
+        }
+        Err(WsError::Close(reason)) => {
+            log::debug!("[WS] closing with {:?}", reason);
+            let _ = session.close(Some(reason)).await;
+        }
+        Err(WsError::ClientGone) => {}
+    }
 
     log::debug!("[WS] disconnected");
+}
+
+/// Maps an invalid frame from the client to the close reason
+fn protocol_error(err: ProtocolError) -> WsError {
+    match err {
+        ProtocolError::Overflow => WsError::Close((CloseCode::Size, "message too large").into()),
+        ProtocolError::Io(err) => {
+            log::debug!("[WS] connection error: {}", err);
+            WsError::ClientGone
+        }
+        err => {
+            log::warn!("[WS] protocol error: {}", err);
+            WsError::Close((CloseCode::Protocol, err.to_string()).into())
+        }
+    }
+}
+
+/// Handles a {"sensor": "<id>"} message: subscribes to the sensor, or unsubscribes if already subscribed.
+///
+/// Invalid messages and sensors without read permission are ignored, the protocol has no error messages
+/// (clients treat every message as an event). Failures of the listener end the connection, its subscriptions are
+/// unknown then.
+async fn toggle_subscription(
+    text: &str,
+    subs: &mut HashSet<Uuid>,
+    listener: &mut PgListener,
+    session: &mut actix_ws::Session,
+    state: &AppState,
+    user_id: Uuid,
+) -> Result<(), WsError> {
+    let msg = match serde_json::from_str::<SocketMessage>(text) {
+        Ok(msg) => msg,
+        Err(err) => {
+            log::warn!("[WS] invalid message: {}", err);
+            return Ok(());
+        }
+    };
+
+    let channel = format!("sensor/{}", msg.sensor);
+
+    // Check if we are already subscribed on the sensor channel
+    if subs.contains(&msg.sensor) {
+        // Unsubscribing needs no permission check
+        if let Err(err) = listener.unlisten(&channel).await {
+            error!("[WS] unlisten on {} failed with: {}", channel, err);
+            return Err(WsError::Close(listener_failed()));
+        }
+
+        subs.remove(&msg.sensor);
+        log::info!("Subs updated {:?}", subs);
+        return Ok(());
+    }
+
+    // check sensor permissions
+    let perm_check = policy::require_sensor_permission(Some(user_id), msg.sensor, UserSensorPerm::Read, state).await;
+    if perm_check.is_err() {
+        log::debug!("[WS] no read permission on {}", msg.sensor);
+        return Ok(());
+    }
+
+    // Listen to sensor channel
+    if let Err(err) = listener.listen(&channel).await {
+        error!("[WS] listen on {} failed with: {}", channel, err);
+        return Err(WsError::Close(listener_failed()));
+    }
+
+    subs.insert(msg.sensor);
+    log::info!("Subs updated {:?}", subs);
+
+    // Gather historical data and send it as well. Live events keep coming without it.
+    match get_sensor_event_history(10, state.db.clone(), msg.sensor).await {
+        Ok(past_events) => {
+            for event in past_events {
+                if session.text(event.data.to_string()).await.is_err() {
+                    return Err(WsError::ClientGone);
+                }
+            }
+        }
+        Err(err) => error!("[WS] get_sensor_event_history failed with: {}", err),
+    }
+
+    Ok(())
 }

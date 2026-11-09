@@ -1,9 +1,9 @@
-use anyhow::anyhow;
-use serde_json::{Value};
-use reqwest::Client;
-use csv::Reader;
 use crate::help::*;
 use crate::me::get_write_api_key;
+use anyhow::anyhow;
+use csv::Reader;
+use reqwest::Client;
+use serde_json::Value;
 
 async fn load_from_file(filename: &str) -> anyhow::Result<Value> {
     if filename.ends_with(".json") {
@@ -48,17 +48,17 @@ async fn load_from_file(filename: &str) -> anyhow::Result<Value> {
 pub async fn handle_ingest_cmd(cmd: Vec<&str>, url: &str) -> anyhow::Result<()> {
     if cmd[1] == "help" {
         print_ingest_help_message();
-        return Ok(())  
+        return Ok(());
     }
     if cmd.len() < 4 {
-       return Err(anyhow!("Invalid command"));    
+        return Err(anyhow!("Invalid command"));
     }
     let sensor_id = cmd[1];
     let api_key = get_write_api_key(sensor_id).await;
     if api_key.is_none() {
         // let _ = create_api_key(url, jwt_token, sensor_id, "WRITE").await;
-        println!("missing API key for writes"); 
-        return Err(anyhow!("Missing API key"));  
+        println!("missing API key for writes");
+        return Err(anyhow!("Missing API key"));
     }
     let mut value: Value = Value::Null;
     match cmd[2] {
@@ -70,19 +70,25 @@ pub async fn handle_ingest_cmd(cmd: Vec<&str>, url: &str) -> anyhow::Result<()> 
             let str = &cmd[3..].concat().to_string();
             value = serde_json::from_str(str)?;
         }
-        "help" => { print_ingest_help_message();
-            return Ok(())
+        "help" => {
+            print_ingest_help_message();
+            return Ok(());
         }
         _ => {
-            println!("unknown subcommand '{}'", cmd[1]); 
-            return Err(anyhow!("Invalid command"));            
+            println!("unknown subcommand '{}'", cmd[1]);
+            return Err(anyhow!("Invalid command"));
         }
     }
     let client = Client::new();
 
     println!("ingest value: {:?}", value);
     let res = client
-        .post(format!("{}/api/sensors/{}/data/ingest?key={}", url, sensor_id, api_key.unwrap()))    
+        .post(format!(
+            "{}/api/sensors/{}/data/ingest?key={}",
+            url,
+            sensor_id,
+            api_key.unwrap()
+        ))
         .json(&value)
         .send()
         .await?;

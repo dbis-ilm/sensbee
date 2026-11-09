@@ -2,14 +2,15 @@ use crate::database::models::api_key::ApiKey;
 use crate::database::models::role::Role;
 use crate::database::models::sensor::FullSensorInfo;
 use crate::database::models::user::UserInfo;
-use crate::database::{role_db, sensor_db, user_db};
+use crate::database::{role_db, sensor_db, sensor_group_db, user_db};
 use crate::state::AppState;
 use derive_more::derive::Display;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::RwLock;
 use uuid::Uuid;
-
+use crate::database::models::sensor_group::SensorGroupInfo;
 #[cfg(feature = "cache_sync")]
 use super::cache_sync;
 
@@ -27,6 +28,7 @@ pub enum MapType {
     Users,
     Sensors,
     ApiKeys,
+    Groups
 }
 
 pub fn purge_all(state: &AppState) {
@@ -34,6 +36,7 @@ pub fn purge_all(state: &AppState) {
     purge_all_sensors(state);
     purge_all_keys(state);
     purge_all_roles(state);
+    purge_all_groups(state);
 }
 
 pub struct CachedData {
@@ -41,6 +44,7 @@ pub struct CachedData {
     pub users: RwLock<HashMap<Uuid, UserInfo>>,
     pub sensors: RwLock<HashMap<Uuid, FullSensorInfo>>,
     pub api_keys: RwLock<HashMap<Uuid, ApiKey>>,
+    pub groups: RwLock<HashMap<Uuid, SensorGroupInfo>>,
 }
 
 pub fn new_cache() -> CachedData {
@@ -49,42 +53,46 @@ pub fn new_cache() -> CachedData {
         users: RwLock::default(),
         sensors: RwLock::default(),
         api_keys: RwLock::default(),
+        groups: RwLock::default(),
     }
 }
 
-/* --------------------------------------------- Roles ---------------------------------------------------- */
-
-pub async fn request_role(role_id: uuid::Uuid, state: &AppState) -> Option<Role> {
+/// Returns the cached entry or loads it with `load` and caches it.
+/// Returns None if the entry doesn't exist or couldn't be loaded (DB errors are logged, but not reported separately)
+async fn request_cached<T: Clone>(
+    map: &RwLock<HashMap<Uuid, T>>,
+    id: Uuid,
+    load: impl Future<Output = anyhow::Result<T>>,
+) -> Option<T> {
     {
-        let roles = state.cache.roles.read().unwrap();
-
-        // Check if role is present in cache
-
-        if let Some(v) = roles.get(&role_id) {
+        // Lock must not be held across the await below
+        if let Some(v) = map.read().unwrap().get(&id) {
             return Some(v.clone());
         }
     }
 
-    // Otherwise, fetch roles from DB and insert them into the cache
+    let v = match load.await {
+        Ok(v) => v,
+        Err(err) => {
+            // Missing entries are expected, other errors are reported as None as well but logged
+            if !matches!(err.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::RowNotFound)) {
+                log::error!("Couldn't load cache entry {}: {}", id, err);
+            }
+            return None;
+        }
+    };
 
-    let r = role_db::get_role(role_id, &state).await;
-
-    if r.is_err() {
-        return None;
-    }
-
-    {
-        let role = r.unwrap();
-
-        let mut roles = state.cache.roles.write().unwrap();
-
-        roles.insert(role_id, role.clone());
-
-        Some(role)
-    }
+    map.write().unwrap().insert(id, v.clone());
+    Some(v)
 }
 
-pub fn purge_role(role_id: uuid::Uuid, state: &AppState) {
+/* --------------------------------------------- Roles ---------------------------------------------------- */
+
+pub async fn request_role(role_id: Uuid, state: &AppState) -> Option<Role> {
+    request_cached(&state.cache.roles, role_id, role_db::get_role(role_id, state)).await
+}
+
+pub fn purge_role(role_id: Uuid, state: &AppState) {
     #[cfg(not(feature = "cache_sync"))]
     state.cache.roles.write().unwrap().remove(&role_id);
 
@@ -104,37 +112,11 @@ pub fn purge_all_roles(state: &AppState) {
 /* ------------------------------------------- User Info -------------------------------------------------- */
 
 pub async fn request_user(user_id: Uuid, state: &AppState) -> Option<UserInfo> {
-    {
-        let users = state.cache.users.read().unwrap();
-
-        // Check if user is present in cache
-
-        if let Some(v) = users.get(&user_id) {
-            return Some(v.clone());
-        }
-    }
-
-    // Otherwise, fetch user from DB and insert them into the cache
-
-    let mut con = state.db.begin().await.unwrap();
-
-    let u = user_db::get_user_info(user_id, con.as_mut()).await;
-
-    let _ = con.commit().await;
-
-    if u.is_err() {
-        return None;
-    }
-
-    {
-        let user = u.unwrap();
-
-        let mut users = state.cache.users.write().unwrap();
-
-        users.insert(user_id, user.clone());
-
-        Some(user)
-    }
+    request_cached(&state.cache.users, user_id, async {
+        let mut con = state.db.acquire().await?;
+        user_db::get_user_info(user_id, &mut *con).await
+    })
+    .await
 }
 
 pub fn purge_user(user_id: Uuid, state: &AppState) {
@@ -156,37 +138,11 @@ pub fn purge_all_users(state: &AppState) {
 /* --------------------------------------------- Sensors ----------------------------------------------------- */
 
 pub async fn request_sensor(sensor_id: Uuid, state: &AppState) -> Option<FullSensorInfo> {
-    {
-        let sensors = state.cache.sensors.read().unwrap();
-
-        // Check if sensor is present in cache
-
-        if let Some(v) = sensors.get(&sensor_id) {
-            return Some(v.clone());
-        }
-    }
-
-    // Otherwise, fetch sensor from DB and insert them into the cache
-
-    let mut con = state.db.begin().await.unwrap();
-
-    let sp = sensor_db::get_full_sensor_info(sensor_id, con.as_mut()).await;
-
-    let _ = con.commit().await;
-
-    if sp.is_err() {
-        return None;
-    }
-
-    {
-        let sp = sp.unwrap();
-
-        let mut sensors = state.cache.sensors.write().unwrap();
-
-        sensors.insert(sensor_id, sp.clone());
-
-        Some(sp)
-    }
+    request_cached(&state.cache.sensors, sensor_id, async {
+        let mut con = state.db.acquire().await?;
+        sensor_db::get_full_sensor_info(sensor_id, &mut *con).await
+    })
+    .await
 }
 
 pub fn purge_sensor(sensor_id: Uuid, state: &AppState) {
@@ -235,33 +191,7 @@ pub fn purge_all_sensors(state: &AppState) {
 /* ----------------------------------------------- API Keys -------------------------------------------------- */
 
 pub async fn request_api_key(key_id: Uuid, state: &AppState) -> Option<ApiKey> {
-    {
-        let keys = state.cache.api_keys.read().unwrap();
-
-        // Check if key is present in cache
-
-        if let Some(v) = keys.get(&key_id) {
-            return Some(v.clone());
-        }
-    }
-
-    // Otherwise, fetch key from DB and insert them into the cache
-
-    let k = sensor_db::get_api_key(key_id, &state).await;
-
-    if k.is_err() {
-        return None;
-    }
-
-    {
-        let key = k.unwrap();
-
-        let mut keys = state.cache.api_keys.write().unwrap();
-
-        keys.insert(key_id, key.clone());
-
-        Some(key)
-    }
+    request_cached(&state.cache.api_keys, key_id, sensor_db::get_api_key(key_id, state)).await
 }
 
 pub fn purge_api_key(key_id: Uuid, state: &AppState) {
@@ -333,12 +263,39 @@ pub fn purge_all_keys(state: &AppState) {
     state.sync.send(MapType::ApiKeys, "".to_owned());
 }
 
+/* --------------------------------------------- Groups ----------------------------------------------------- */
+
+pub async fn request_group(group_id: Uuid, state: &AppState) -> Option<SensorGroupInfo> {
+    request_cached(&state.cache.groups, group_id, async {
+        let mut con = state.db.acquire().await?;
+        sensor_group_db::get_full_sensor_group_info(group_id, &mut *con).await
+    })
+    .await
+}
+
+pub fn purge_group(group_id: Uuid, state: &AppState) {
+    #[cfg(not(feature = "cache_sync"))]
+    state.cache.groups.write().unwrap().remove(&group_id);
+
+    #[cfg(feature = "cache_sync")]
+    state.sync.send(MapType::Groups, group_id.to_string());
+}
+
+pub fn purge_all_groups(state: &AppState) {
+    #[cfg(not(feature = "cache_sync"))]
+    state.cache.groups.write().unwrap().clear();
+
+    #[cfg(feature = "cache_sync")]
+    state.sync.send(MapType::Groups, "".to_owned());
+}
+
 /* ------------------------------------------------ Tests ------------------------------------------------------------ */
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::{database::models::role::ROLE_SYSTEM_GUEST, test_utils::tests::create_test_app};
+    use crate::database::models::role::ROLE_SYSTEM_GUEST;
+    use crate::test::utils::tests::create_test_app;
     use sqlx::PgPool;
 
     #[sqlx::test(

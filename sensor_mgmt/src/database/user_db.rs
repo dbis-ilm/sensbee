@@ -1,10 +1,11 @@
-use crate::database::models::role::{self, ROLE_SYSTEM_USER};
+use crate::database::models::role::ROLE_SYSTEM_USER;
 use crate::database::models::role::{ROLE_SYSTEM_ADMIN, ROLE_SYSTEM_ROOT};
 use crate::database::models::user::*;
 use crate::database::role_db::{self, assign_role};
 use crate::features::cache;
 use crate::features::config::{new_users_default_verified, root_user_email};
 use crate::handler::models::requests::RegisterUserRequest;
+use crate::utils::AppError;
 use crate::{
     database::models::user::User, handler::models::requests::EditUserInfoRequest, state::AppState,
 };
@@ -16,10 +17,10 @@ use uuid::Uuid;
 /// Create a new user and insert into the database. Fails if a user
 /// with the same email exists already.
 pub async fn register_user(user_info: RegisterUserRequest, state: &AppState) -> Result<User> {
-    let exists = user_exists(user_info.email.clone(), &state).await;
+    let exists = user_exists(user_info.email.clone(), &state).await?;
 
     if exists {
-        anyhow::bail!("User with email {} already exists!", user_info.email)
+        return Err(AppError::bad_request(format!("User with email {} already exists!", user_info.email)).into());
     }
 
     let mut tx = state.db.begin().await?;
@@ -42,7 +43,7 @@ pub async fn register_user(user_info: RegisterUserRequest, state: &AppState) -> 
 
     // ----- Add user role -----
 
-    let user_role = cache::request_role(role::ROLE_SYSTEM_USER, &state).await;
+    let user_role = cache::request_role(ROLE_SYSTEM_USER, &state).await;
 
     if user_role.is_none() {
         let _ = tx.rollback().await;
@@ -61,7 +62,7 @@ pub async fn register_user(user_info: RegisterUserRequest, state: &AppState) -> 
         anyhow::bail!(err);
     }
 
-    let _ = tx.commit().await;
+    tx.commit().await?;
 
     Ok(user)
 }
@@ -71,7 +72,7 @@ pub async fn verify_user(user_id: Uuid, state: &AppState) -> Result<()> {
     let user = cache::request_user(user_id, state).await;
 
     if user.is_none() {
-        anyhow::bail!("Couldn't find user with id {}!", user_id);
+        return Err(AppError::not_found(format!("Couldn't find user with id {}!", user_id)).into());
     }
 
     let query_result = sqlx::query(
@@ -98,19 +99,16 @@ pub async fn edit_user_info(
     new_info: EditUserInfoRequest,
     state: &AppState,
 ) -> Result<()> {
-    // Input validation
-
     if new_info.name.len() == 0 {
-        anyhow::bail!("new name cant be empty");
+        return Err(AppError::bad_request("new name cant be empty").into());
     }
     if new_info.email.len() == 0 {
-        anyhow::bail!("new email cant be empty");
+        return Err(AppError::bad_request("new email cant be empty").into());
     }
-    // TODO validate that this is a valid email?
 
     let user = cache::request_user(user_id, state).await;
     if user.is_none() {
-        anyhow::bail!("Couldn't find user with id {}!", user_id);
+        return Err(AppError::not_found(format!("Couldn't find user with id {}!", user_id)).into());
     }
 
     let u = user.unwrap();
@@ -132,7 +130,7 @@ pub async fn edit_user_info(
         anyhow::bail!(err)
     }
 
-    let _ = tx.commit().await;
+    tx.commit().await?;
 
     cache::purge_user(user_id, state);
 
@@ -144,7 +142,7 @@ pub async fn delete_user(user_id: Uuid, state: &AppState) -> Result<()> {
     let user = cache::request_user(user_id, state).await;
 
     if user.is_none() {
-        anyhow::bail!("Couldn't find user with id {}!", user_id);
+        return Err(AppError::not_found(format!("Couldn't find user with id {}!", user_id)).into());
     }
 
     let u = user.unwrap();
@@ -212,7 +210,7 @@ pub async fn delete_user(user_id: Uuid, state: &AppState) -> Result<()> {
         anyhow::bail!(err)
     }
 
-    let _ = tx.commit().await;
+    tx.commit().await?;
 
     cache::purge_user(u.id, state);
     cache::purge_sensors_owned_by(u.id, state);
@@ -221,7 +219,7 @@ pub async fn delete_user(user_id: Uuid, state: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// After a successfull oauth flow this will be called to login the authenticated user
+/// After a successfully oauth flow this will be called to login the authenticated user
 /// If no account is found, a new one will be created
 /// TODO honor claims for the oauth provider for roles?
 pub async fn login_from_oauth(name: &str, iss: &str, sub: &str, state: &AppState) -> Result<User> {
@@ -304,7 +302,7 @@ pub async fn login_from_oauth(name: &str, iss: &str, sub: &str, state: &AppState
     }
 
     // We need to match our records to the OIDC given values as they might have changed there
-    // NOTE we could check if they already match and only update if they dont!
+    // NOTE we could check if they already match and only update if they don't!
     edit_user_info(
         user.id,
         EditUserInfoRequest {
@@ -319,15 +317,14 @@ pub async fn login_from_oauth(name: &str, iss: &str, sub: &str, state: &AppState
 }
 
 /// Check if a user with the given email exists.
-pub async fn user_exists(email: String, state: &AppState) -> bool {
+pub async fn user_exists(email: String, state: &AppState) -> Result<bool> {
     let exists: bool = sqlx::query("SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)")
         .bind(email.to_owned())
         .fetch_one(&state.db)
-        .await
-        .unwrap()
+        .await?
         .get(0);
 
-    exists
+    Ok(exists)
 }
 
 pub async fn get_user_by_id(user_id: Uuid, state: &AppState) -> Result<User> {
@@ -335,7 +332,7 @@ pub async fn get_user_by_id(user_id: Uuid, state: &AppState) -> Result<User> {
 
     let res = get_user_by_id_impl(user_id, con.as_mut()).await;
 
-    let _ = con.commit().await;
+    con.commit().await?;
 
     res
 }
@@ -424,7 +421,7 @@ pub async fn user_list(state: &AppState) -> Result<Vec<UserInfo>> {
         res.push(user_info?);
     }
 
-    let _ = con.commit().await;
+    con.commit().await?;
 
     Ok(res)
 }

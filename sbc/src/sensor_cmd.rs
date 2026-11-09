@@ -1,16 +1,16 @@
+use crate::help::*;
+use crate::me::get_role_id;
 use anyhow::anyhow;
-use serde_json::{json, Value};
 use json_to_table::{json_to_table, Orientation};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Client;
-use crate::help::*;
-use crate::me::get_role_id;
+use serde_json::{json, Value};
 
 async fn sensor_create(url: &str, jwt_token: &str, cmd: &str) -> anyhow::Result<()> {
     let user_role = get_role_id("User");
-    
+
     let mut value: Value = serde_json::from_str(cmd)?;
-    
+
     // add permissions if missing
     if value["permissions"].is_null() {
         if let Some(obj) = value.as_object_mut() {
@@ -40,7 +40,7 @@ async fn sensor_create(url: &str, jwt_token: &str, cmd: &str) -> anyhow::Result<
     headers.insert(AUTHORIZATION, HeaderValue::from_str(jwt_token).unwrap());
     let client = Client::new();
     let res = client
-        .post(format!("{}/api/sensors/create", url))    
+        .post(format!("{}/api/sensors/create", url))
         .headers(headers)
         .json(&value)
         .send()
@@ -108,12 +108,19 @@ async fn sensor_list(url: &str, jwt_token: &str) -> anyhow::Result<()> {
         .send()
         .await?;
     let value: Value = res.json().await.unwrap();
-    let table = json_to_table(&value).object_orientation(Orientation::Row).to_string();
+    let table = json_to_table(&value)
+        .object_orientation(Orientation::Row)
+        .to_string();
     println!("{}", table);
     Ok(())
 }
 
-async fn sensor_delete_key(url: &str, jwt_token: &str, sensor_id: &str, key_id: &str) -> anyhow::Result<()> {
+async fn sensor_delete_key(
+    url: &str,
+    jwt_token: &str,
+    sensor_id: &str,
+    key_id: &str,
+) -> anyhow::Result<()> {
     let mut headers = HeaderMap::new();
     headers.insert(
         CONTENT_TYPE,
@@ -122,7 +129,10 @@ async fn sensor_delete_key(url: &str, jwt_token: &str, sensor_id: &str, key_id: 
     headers.insert(AUTHORIZATION, HeaderValue::from_str(jwt_token).unwrap());
     let client = Client::new();
     let res = client
-        .delete(format!("{}/api/sensors/{}/api_key/{}/delete", url, sensor_id, key_id))
+        .delete(format!(
+            "{}/api/sensors/{}/api_key/{}/delete",
+            url, sensor_id, key_id
+        ))
         .headers(headers)
         .send()
         .await?;
@@ -132,7 +142,12 @@ async fn sensor_delete_key(url: &str, jwt_token: &str, sensor_id: &str, key_id: 
     Ok(())
 }
 
-async fn sensor_create_read_key(url: &str, jwt_token: &str, sensor_id: &str, key_name: &str) -> anyhow::Result<()> {
+async fn sensor_create_read_key(
+    url: &str,
+    jwt_token: &str,
+    sensor_id: &str,
+    key_name: &str,
+) -> anyhow::Result<()> {
     let value = json!({
         "name": key_name,
         "operation": "READ",
@@ -145,7 +160,7 @@ async fn sensor_create_read_key(url: &str, jwt_token: &str, sensor_id: &str, key
     headers.insert(AUTHORIZATION, HeaderValue::from_str(jwt_token).unwrap());
     let client = Client::new();
     let res = client
-        .post(format!("{}/api/sensors/{}/api_key/create", url, sensor_id))    
+        .post(format!("{}/api/sensors/{}/api_key/create", url, sensor_id))
         .headers(headers)
         .json(&value)
         .send()
@@ -154,11 +169,16 @@ async fn sensor_create_read_key(url: &str, jwt_token: &str, sensor_id: &str, key
     if let Some(key) = json.as_object() {
         println!("created read key: {}", key["key"]);
     }
-        // TODO: add to ME
+    // TODO: add to ME
     Ok(())
 }
 
-async fn sensor_create_write_key(url: &str, jwt_token: &str, sensor_id: &str, key_name: &str) -> anyhow::Result<()> {
+async fn sensor_create_write_key(
+    url: &str,
+    jwt_token: &str,
+    sensor_id: &str,
+    key_name: &str,
+) -> anyhow::Result<()> {
     let value = json!({
         "name": key_name,
         "operation": "WRITE",
@@ -171,7 +191,7 @@ async fn sensor_create_write_key(url: &str, jwt_token: &str, sensor_id: &str, ke
     headers.insert(AUTHORIZATION, HeaderValue::from_str(jwt_token).unwrap());
     let client = Client::new();
     let res = client
-        .post(format!("{}/api/sensors/{}/api_key/create", url, sensor_id))    
+        .post(format!("{}/api/sensors/{}/api_key/create", url, sensor_id))
         .headers(headers)
         .json(&value)
         .send()
@@ -180,7 +200,7 @@ async fn sensor_create_write_key(url: &str, jwt_token: &str, sensor_id: &str, ke
     if let Some(key) = json.as_object() {
         println!("created write key: {}", key["key"]);
     }
-            // TODO: add to ME
+    // TODO: add to ME
     Ok(())
 }
 
@@ -194,16 +214,16 @@ pub async fn handle_sensor_cmd(cmd: Vec<&str>, url: &str, jwt_token: &str) -> an
             let _ = sensor_create(url, jwt_token, &cmd[2..].concat().to_string()).await;
         }
         "delete" => {
-                    if cmd.len() < 3 {
-                        println!("sensor_id missing");
-                        return Err(anyhow!("Invalid command"));
-                    }
-                    let _ = sensor_delete(url, jwt_token, cmd[2]).await;
+            if cmd.len() < 3 {
+                println!("sensor_id missing");
+                return Err(anyhow!("Invalid command"));
+            }
+            let _ = sensor_delete(url, jwt_token, cmd[2]).await;
         }
         "info" => {
             if cmd.len() < 3 {
-                        println!("sensor_id missing");
-                        return Err(anyhow!("Invalid command"));
+                println!("sensor_id missing");
+                return Err(anyhow!("Invalid command"));
             }
             let _ = sensor_info(url, jwt_token, cmd[2]).await;
         }
@@ -216,25 +236,25 @@ pub async fn handle_sensor_cmd(cmd: Vec<&str>, url: &str, jwt_token: &str) -> an
                 return Err(anyhow!("Invalid command"));
             }
             let _ = sensor_delete_key(url, jwt_token, cmd[2], cmd[3]).await;
-        },
+        }
         "create_read_key" => {
             if cmd.len() < 4 {
                 println!("sensor id or key name missing");
                 return Err(anyhow!("Invalid command"));
             }
             let _ = sensor_create_read_key(url, jwt_token, cmd[2], cmd[3]).await;
-        },
+        }
         "create_write_key" => {
             if cmd.len() < 4 {
                 println!("sensor id or key name missing");
                 return Err(anyhow!("Invalid command"));
             }
             let _ = sensor_create_write_key(url, jwt_token, cmd[2], cmd[3]).await;
-        },
+        }
         "help" => print_sensor_help_message(),
         _ => {
             println!("unknown subcommand '{}'", cmd[1]);
-            return Err(anyhow!("Invalid command"));            
+            return Err(anyhow!("Invalid command"));
         }
     }
     Ok(())

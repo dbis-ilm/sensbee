@@ -7,3 +7,4 @@ pub mod role;
 pub mod sensor;
 pub mod sensor_perm;
 pub mod user;
+pub mod sensor_group;

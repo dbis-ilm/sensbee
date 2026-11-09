@@ -57,7 +57,7 @@ pub struct SharedState {
 impl SharedState {
     fn new(pool: sqlx::PgPool) -> AppState {
         // Due to the fact that some inits require the AppState before it is fully initialized we create one
-        // where these services are none and set afterwards
+        // where these services are none and set afterward
         // so during init those are not available!
 
         let cfg = parse_config().unwrap();
@@ -90,7 +90,7 @@ impl SharedState {
         // Now that we have an AppState struct and the event handling we can init the mqtt service which depends on the other things existing
         state.mqtt_listener = Some(Arc::new(mqtt_service_init(Arc::new(state.clone()))));
 
-        // the now correctly initilaized AppState
+        // the now correctly initialized AppState
         Arc::new(state)
     }
 }
@@ -102,9 +102,9 @@ pub fn init_app_state(pool: sqlx::PgPool) -> AppState {
     SharedState::new(pool)
 }
 
-/// When we are in a development mode and and have a root user set, then we create it with correct roles
+/// When we are in a development mode and have a root user set, then we create it with correct roles
 pub async fn development_setup(state: &AppState) {
-    // When in development mode, we check whether we need to setup a root user
+    // When in development mode, we check whether we need to set up a root user
     if !is_prod_mode(&state.cfg) {
         let root_email = match root_user_email(state) {
             Some(v) => v,

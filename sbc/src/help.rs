@@ -53,7 +53,7 @@ help   - print this help message"#;
 }
 
 pub fn print_ingest_help_message() {
- let msg = r#"Available subcommands for ingest:
+    let msg = r#"Available subcommands for ingest:
 file   - ingest data from a file to the sensor identified by the id
     ingest <sensor_id> file 'data.csv'
 json   - ingest data in JSON format to the sensor identified by the id
@@ -64,16 +64,15 @@ help   - print this help message"#;
 }
 
 pub fn print_data_help_message() {
- let msg = r#"Available subcommands for data:
+    let msg = r#"Available subcommands for data:
 show   - show data of the sensor identified by the id
     data show <sensor_id> 
 help   - print this help message"#;
     println!("{}", msg)
 }
 
-
 pub fn print_user_help_message() {
- let msg = r#"Available subcommands for user:
+    let msg = r#"Available subcommands for user:
 me     - print information about the current user
 list   - list all registered users
     user list
@@ -85,7 +84,7 @@ help   - print this help message"#;
 }
 
 pub fn print_role_help_message() {
- let msg = r#"Available subcommands for role:
+    let msg = r#"Available subcommands for role:
 list   - list all roles
     role list
 create - create a new role 
@@ -100,5 +99,5 @@ macro_rules! not_implemented {
     };
     ($msg:expr) => {
         return Err(anyhow!("not implemented: {}", $msg))
-    }
+    };
 }

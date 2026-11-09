@@ -3,8 +3,18 @@
 Authentication & Authorization
 =============================
 
-To access endpoints that require authorized access the request must contain an Authorization header.
-Receiving such a header is done via one the following methods:
+To access endpoints that require authorized access the request must provide a valid Authorization Token.
+The existence of a token is checked in the following locations and given order:
+
+A cookie with the name `sensbee_session`.
+
+An authorization header in the form of a `Bearer Token <https://swagger.io/docs/specification/v3_0/authentication/bearer-authentication/>`_.
+
+Or via the `jwt` query parameter.
+
+More details about the implementation can be found in `sensor_mgmt/authentication/jwt_auth.rs`.
+
+Generating this token can be done via the following methods:
 
 Authentication
 --------------
@@ -12,13 +22,6 @@ To authenticate a user we use `OpenID Connect <https://openid.net/developers/how
 
 You can also use any other OIDC server by simply providing its credentials.
 Once OIDC credentials have been created add them to the :ref:`config`.
-
-Mock OIDC
-^^^^^^^^^
-By default the repository comes with a preconfigured mock OIDC. It will always respond with a successfully login for the same user.
-
-.. caution::
-    This should only be used for local development or CI.
 
 
 DBIS Authentik

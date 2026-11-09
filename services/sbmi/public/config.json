@@ -1,0 +1,8 @@
+{
+  "apiUrl": "http://localhost:8080",
+  "map": {
+    "startPos": [50.681775, 10.940129],
+    "startZoom": 15,
+    "sensorZoom": 16
+  }
+}

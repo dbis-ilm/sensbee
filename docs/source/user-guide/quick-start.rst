@@ -9,11 +9,11 @@ For a detailed component overview consult the :ref:`ref-arch` documentation page
 Preamble
 --------
 
-According to the :ref:`ref-auth` section, SensBee uses OIDC to authenticate users. This requires to setup custom OIDC provider.
+According to the :ref:`ref-auth` section, SensBee uses OIDC to authenticate users. For production deployments, this requires the setup of a custom OIDC provider.
 
 For quick-start purpose, we offer a 'development' mode which creates a default admin user during startup, according to the specified `root_user_email` field in the :ref:`config`.
 All login requests with this user will automatically result in a successful login, without requiring to provide further authentication parameters.
-This allows to try out the SensBee system before setting up OIDC provider for the deployment during production.
+This allows to try out the SensBee system before setting up an OIDC provider for the deployment during production.
 
 Getting the setup up and running
 --------------------------------

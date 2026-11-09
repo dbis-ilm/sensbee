@@ -5,10 +5,10 @@
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="Tutorial" href="tutorial.html"><link rel="prev" title="Quick Start Guide" href="quick-start.html">
 
-    <!-- Generated with Sphinx 8.2.3 and Furo 2025.09.25 -->
+    <!-- Generated with Sphinx 8.2.3 and Furo 2025.12.19 -->
         <title>SensBee Management Interface - SensBee - Sensor Database Engine documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
-    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=580074bf" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
     
@@ -219,6 +219,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../references/user.html">User</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/roles.html">Roles</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/sensor.html">Sensors</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references/sensor-groups.html">Sensor Groups</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/data-transformer.html">Data Transformer</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/event-system.html">Event System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/arch.html">Architecture</a></li>
@@ -276,6 +277,21 @@
 <h2>Sensor creation<a class="headerlink" href="#sensor-creation" title="Link to this heading">¶</a></h2>
 <p>Any user may create their own sensors.</p>
 <p>Click on <cite>Sensors</cite> and then on the <cite>+</cite> sign. Now fill out the form to create a sensor.</p>
+</section>
+<section id="editing-sensors-and-sensor-groups">
+<h2>Editing sensors and sensor groups<a class="headerlink" href="#editing-sensors-and-sensor-groups" title="Link to this heading">¶</a></h2>
+<p>Open the info of a sensor or sensor group and click on the edit (pencil) button. Besides name, description and the
+other settings, the form allows to change the columns (see <a class="reference internal" href="../references/sensor.html#ref-sensor-editing"><span class="std std-ref">Sensor Editing</span></a>):</p>
+<ul class="simple">
+<li><p>Existing columns can be renamed and get a new type, unit or ingest mode, they keep their stored data.</p></li>
+<li><p><cite>Add column</cite> adds a new column, which is empty for the data that was already stored.</p></li>
+<li><p>The remove button next to a column removes it together with its stored data.</p></li>
+</ul>
+<p>Changes that affect the stored data, i.e. removed columns and type changes that may change stored values (e.g. <cite>FLOAT</cite>
+to <cite>INT</cite>), are listed in a confirmation dialog when saving. Confirming it applies them, e.g. values are rounded and
+values that can’t be converted become NULL.</p>
+<p>The columns of a sensor in a group are only shown in its edit form, they can be changed in the edit form of the group
+for all its sensors at once.</p>
 </section>
 <section id="sensor-related-resources">
 <h2>Sensor related resources<a class="headerlink" href="#sensor-related-resources" title="Link to this heading">¶</a></h2>
@@ -346,6 +362,7 @@
             <ul>
 <li><a class="reference internal" href="#">SensBee Management Interface</a><ul>
 <li><a class="reference internal" href="#sensor-creation">Sensor creation</a></li>
+<li><a class="reference internal" href="#editing-sensors-and-sensor-groups">Editing sensors and sensor groups</a></li>
 <li><a class="reference internal" href="#sensor-related-resources">Sensor related resources</a></li>
 <li><a class="reference internal" href="#other-resources">Other resources</a></li>
 </ul>

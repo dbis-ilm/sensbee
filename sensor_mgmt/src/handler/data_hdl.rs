@@ -1,11 +1,10 @@
 use crate::database::data_db::{delete_sensor_data, get_data};
-use crate::database::models::db_structs::DBOperation;
-use crate::features::cache;
-use crate::features::user_sens_perm::UserSensorPerm;
+use crate::database::models::db_structs::{DBOperation, DBOrdering};
 use crate::handler::models::requests::{DataLoadRequestParams, SensorDataDeletionParams};
 use crate::handler::{main_hdl, policy};
 use crate::state::AppState;
-use actix_web::{delete, get, web, Responder};
+use crate::utils::{AppError, CIQuery};
+use actix_web::{delete, get, web, HttpResponse};
 use chrono::Utc;
 
 /* ------------------------------------------------ Sensor Data ------------------------------------------------------------ */
@@ -22,7 +21,7 @@ pub(crate) const COMMON_TAG: &str = "Sensor / Data";
     description = "Deletes entries from the sensor data table for the specified sensor and the time range.<br>\
     Deleting all sensor data by omitting the 'from' and 'to' parameter can only be executed by also specifying the 'purge' flag.",
     params(
-        ("id" = String, Path, description = "The uuid of the sensor", example = json!(uuid::Uuid::new_v4().to_string())),
+        ("id" = Uuid, Path, description = "The uuid of the sensor", example = json!(uuid::Uuid::new_v4().to_string())),
         ("key" = String, Query, description = "The provided API key for writing data.", example = json!(uuid::Uuid::new_v4().to_string())),
         ("from" = Option<String>, Query, description = "Lower border for deleting data entries, RFC3339 without timezone information", example="2006-01-02T15:04:05"),
         ("to" = Option<String>, Query, description = "Upper border for deleting data entries, RFC3339 without timezone information", example="2006-01-02T15:04:05"),
@@ -32,51 +31,38 @@ pub(crate) const COMMON_TAG: &str = "Sensor / Data";
     ),
     tag = COMMON_TAG,
     responses(
-        (status = 200, description = "Returns ok if the deletion was successful."),
-        (status = 401, description= "Returns an unauthorized error if access is not permitted."),
-        (status = 500, description= "Returns an error if the sensor does not exist or data couldn't be deleted."),
+        (status = 204, description = "Returns NO_CONTENT if the deletion was successful."),
+        (status = 400, description= "Returns a bad request error if neither a time range nor the 'purge' flag is given."),
+        (status = 401, description= "Returns an unauthorized error if no valid api key was provided and guests have no access."),
+        (status = 403, description= "Returns a forbidden error if the api key doesn't belong to the sensor or the operation."),
+        (status = 404, description= "Returns a not found error if the sensor does not exist."),
+        (status = 500, description= "Returns an error if data couldn't be deleted."),
     ),
 )]
 #[delete("/sensors/{id}/data/delete")]
 async fn delete_sensor_data_handler(
     sensor_id: web::Path<uuid::Uuid>,
-    params: web::Query<SensorDataDeletionParams>,
+    params: CIQuery<SensorDataDeletionParams>,
     state: web::Data<AppState>,
-) -> impl Responder {
+) -> Result<HttpResponse, AppError> {
     let sensor_id = sensor_id.into_inner();
-
-    // Retrieves the api key if it exists and is valid
-
-    let api_key = match params.key {
-        Some(key) => cache::request_api_key(key, &state).await,
-        None => None,
-    };
 
     // Verifies key or guest access
 
-    let has_access = match api_key {
-        Some(key) => key.sensor_id == sensor_id && key.operation == DBOperation::WRITE,
-        None => policy::require_sensor_permission(None, sensor_id, UserSensorPerm::Write, &state)
-            .await
-            .is_none(),
-    };
-
-    if !has_access {
-        return policy::unauthorized("No permissions to delete sensor data!".to_string()).unwrap();
-    }
+    policy::require_sensor_key_permission(sensor_id, params.key, DBOperation::WRITE, &state).await?;
 
     if params.from.is_none()
         && params.to.is_none()
         && (params.purge.is_none() || !params.purge.unwrap())
     {
-        return policy::internal_error(
-            "Missing 'purge' flag for absent deletion time interval!".to_string(),
-        );
+        return Err(AppError::bad_request(
+            "Missing 'purge' flag for absent deletion time interval!",
+        ));
     }
 
-    let result = delete_sensor_data(sensor_id, params.into_inner(), &state).await;
+    delete_sensor_data(sensor_id, params.into_inner(), &state).await?;
 
-    main_hdl::send_result(&result)
+    Ok(main_hdl::no_content())
 }
 
 ///
@@ -91,9 +77,9 @@ async fn delete_sensor_data_handler(
     params(
         ("id" = String, Path, description = "The uuid of the sensor", example = json!(uuid::Uuid::new_v4().to_string())),
         ("key" = String, Query, description = "The provided API key for reading data.", example = json!(uuid::Uuid::new_v4().to_string())),
-        ("limit" = Option<String>, Query, description = "If this parameter is not present a limit of 10 entries will be assumed as the default.", example = "10"),
-        ("ordering" = Option<String>, Query, description = "DESC or ASC", example = "DESC"),
-        ("order_col" = Option<String>, Query, description = "The column name to order to result values. By default the time column is used.", example = "col1"),
+        ("limit" = Option<u64>, Query, description = "If this parameter is not present a limit of 10 entries will be assumed as the default.", example = 10),
+        ("ordering" = Option<String>, Query, description = "DESC or ASC, default is DESC", example = "DESC"),
+        ("order_col" = Option<String>, Query, description = "The column name to order to result values. By default the time column is used.", example = "Col 1"),
         ("from" = Option<String>, Query, description = "Lower border for data retrieval, RFC3339 without timezone information", example="2006-01-02T15:04:05"),
         ("to" = Option<String>, Query, description = "Upper border for data retrieval, RFC3339 without timezone information", example="2006-01-02T15:04:05"),
         ("from_inclusive" = Option<bool>, Query, description = "If the 'from' range border should be considered inclusive, default=true"),
@@ -108,38 +94,25 @@ async fn delete_sensor_data_handler(
     ),
     tag = COMMON_TAG,
     responses(
-        (status = 200, description = "Returns the retrieved key/value data.", body=Vec<Value>, example=json!([{"created_at": Utc::now().naive_utc(), "col1": 42, "col2": 51.234, "col3": "Hello"}])),
-        (status = 401, description= "Returns an unauthorized error if access is not permitted."),
-        (status = 500, description= "Returns an error if the sensor does not exist or the data couldn't be retrieved."),
+        (status = 200, description = "Returns the retrieved key/value data.", body=Vec<Value>, example=json!([{"created_at": Utc::now().naive_utc(), "col 1": 42, "2. col": 51.234, "👻 col ": "Hello"}])),
+        (status = 400, description= "Returns a bad request error if the requested columns, aggregations or time grouping are invalid."),
+        (status = 401, description= "Returns an unauthorized error if no valid api key was provided and guests have no access."),
+        (status = 403, description= "Returns a forbidden error if the api key doesn't belong to the sensor or the operation."),
+        (status = 404, description= "Returns a not found error if the sensor does not exist."),
+        (status = 500, description= "Returns an error if the data couldn't be retrieved."),
     ),
 )]
 #[get("/sensors/{id}/data/load")]
 async fn get_sensor_data_handler(
     path: web::Path<uuid::Uuid>,
-    params: web::Query<DataLoadRequestParams>,
+    params: CIQuery<DataLoadRequestParams>,
     state: web::Data<AppState>,
-) -> impl Responder {
+) -> Result<HttpResponse, AppError> {
     let sensor_id = path.into_inner();
-
-    // Retrieves the api key if it exists and is valid
-
-    let api_key = match params.key {
-        Some(key) => cache::request_api_key(key, &state).await,
-        None => None,
-    };
 
     // Verifies key or guest access
 
-    let has_access = match api_key {
-        Some(key) => key.sensor_id == sensor_id && key.operation == DBOperation::READ,
-        None => policy::require_sensor_permission(None, sensor_id, UserSensorPerm::Read, &state)
-            .await
-            .is_none(),
-    };
-
-    if !has_access {
-        return policy::unauthorized("No permissions to read sensor data!".to_string()).unwrap();
-    }
+    policy::require_sensor_key_permission(sensor_id, params.key, DBOperation::READ, &state).await?;
 
     // By default, we enforce a limit of 10 rows if no limit is set
     let mut query_params = params.into_inner();
@@ -147,9 +120,13 @@ async fn get_sensor_data_handler(
         query_params.limit = Some(10);
     }
 
+    if query_params.ordering.is_none() {
+        query_params.ordering = Some(DBOrdering::DESC);
+    }
+
     let result = get_data(sensor_id, query_params, &state).await;
 
-    main_hdl::send_result(&result)
+    main_hdl::json_result(result)
 }
 
 /* ------------------------------------------------ Tests ------------------------------------------------------------ */
@@ -157,14 +134,14 @@ async fn get_sensor_data_handler(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::database::data_db::{GROUPED_TIME_COL_NAME, TIME_COL_NAME};
-    use crate::database::models::db_structs::{DBAggregation, DBOrdering};
+    use crate::database::models::db_structs::{DBAggregation, DBOrdering, SanitizedString};
+    use crate::database::models::sensor::{ColumnType, GROUPED_TIME_COL_NAME, TIME_COL_NAME};
     use crate::features::config::TIMESTAMP_FORMAT;
-    use crate::handler::models::requests::DataLoadRequestColumns;
+    use crate::handler::models::requests::DataLoadRequestColumn;
     use crate::handler::models::requests::SensorDataIngestEntry;
-    use crate::test_utils::tests::{
-        create_test_api_keys, create_test_app, create_test_sensors, execute_request, john,
-    };
+    use crate::test::sensors::tests::{create_test_api_keys, TestSensors};
+    use crate::test::users::tests::JOHN;
+    use crate::test::utils::tests::{create_test_app, execute_request, sensor_variant_tests};
     use actix_http::body::BoxBody;
     use actix_http::{Method, Request};
     use actix_web::dev::{Service, ServiceResponse};
@@ -177,590 +154,22 @@ pub mod tests {
     use std::collections::HashMap;
     use uuid::Uuid;
 
-    #[sqlx::test(migrations = "../migrations", fixtures("users", "roles", "user_roles"))]
-    async fn test_ingest_sensor(pool: PgPool) {
-        let (app, state) = create_test_app(pool).await;
+    sensor_variant_tests!(
+        test_delete_sensor_data, test_delete_sensor_data_grouped => test_delete_sensor_data_body,
+        fixtures("users", "roles", "user_roles")
+    );
 
-        let test_sens = create_test_sensors(&state).await;
+    async fn test_delete_sensor_data_body(app: impl Service<Request, Response=ServiceResponse<BoxBody>, Error=actix_web::Error>,
+                                          state: AppState, test_sens: TestSensors) {
         let test_keys = create_test_api_keys(&state).await;
-
-        let target_sensor_own = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor")
-            .unwrap();
-        let target_sensor_allowed = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor2")
-            .unwrap();
-        let target_sensor_not_allowed = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor4")
-            .unwrap();
-        let public_sensor = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor5")
-            .unwrap();
-
-        let payload = json!({
-            "col1": 42,
-            "col2": 56.789,
-            "col3": "Hello",
-        });
-
-        let data_entry = SensorDataIngestEntry::from_json(payload, None);
-
-        // --- Ingest allowed (his own) sensor data as john with key - Should succeed ---
-
-        let api_key_write = test_keys
-            .iter()
-            .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_own.1
-                    && k.operation == DBOperation::WRITE
-            })
-            .unwrap()
-            .id;
-
-        let _ = execute_request(
-            &format!(
-                "/api/sensors/{}/data/ingest?key={}",
-                target_sensor_own.1, api_key_write
-            ),
-            Method::POST,
-            None,
-            Some(vec![data_entry.clone()]),
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // --- Ingest allowed sensor data as john with key - Should succeed ---
-
-        let api_key_write = test_keys
-            .iter()
-            .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_allowed.1
-                    && k.operation == DBOperation::WRITE
-            })
-            .unwrap()
-            .id;
-
-        let _ = execute_request(
-            &format!(
-                "/api/sensors/{}/data/ingest?key={}",
-                target_sensor_allowed.1, api_key_write
-            ),
-            Method::POST,
-            None,
-            Some(vec![data_entry.clone()]),
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // --- Ingest allowed sensor as john with valid key but wrong op (READ) - Should fail ---
-
-        let api_key_read = test_keys
-            .iter()
-            .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_allowed.1
-                    && k.operation == DBOperation::READ
-            })
-            .unwrap()
-            .id;
-
-        let _ = execute_request(
-            &format!(
-                "/api/sensors/{}/data/ingest?key={}",
-                target_sensor_allowed.1, api_key_read
-            ),
-            Method::POST,
-            None,
-            Some(vec![data_entry.clone()]),
-            None,
-            StatusCode::UNAUTHORIZED,
-            &app,
-        )
-        .await;
-
-        // --- Ingest un-allowed sensor with valid key (john) of wrong sensor - Should fail ---
-
-        let _ = execute_request(
-            &format!(
-                "/api/sensors/{}/data/ingest?key={}",
-                target_sensor_not_allowed.1, api_key_write
-            ),
-            Method::POST,
-            None,
-            Some(vec![data_entry.clone()]),
-            None,
-            StatusCode::UNAUTHORIZED,
-            &app,
-        )
-        .await;
-
-        // --- Ingest sensor with invalid key - Should fail ---
-
-        let _ = execute_request(
-            &format!(
-                "/api/sensors/{}/data/ingest?key={}",
-                target_sensor_not_allowed.1,
-                Uuid::new_v4()
-            ),
-            Method::POST,
-            None,
-            Some(vec![data_entry.clone()]),
-            None,
-            StatusCode::UNAUTHORIZED,
-            &app,
-        )
-        .await;
-
-        // --- Ingest non-existing sensor without key - Should fail ---
-
-        let _ = execute_request(
-            &format!("/api/sensors/{}/data/ingest", Uuid::new_v4()),
-            Method::POST,
-            None,
-            Some(vec![data_entry.clone()]),
-            None,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &app,
-        )
-        .await;
-
-        // --- Ingest public sensor without key - Should succeed ---
-
-        let _ = execute_request(
-            &format!("/api/sensors/{}/data/ingest", public_sensor.1),
-            Method::POST,
-            None,
-            Some(vec![data_entry.clone()]),
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // --- Ingest public sensor with valid key of wrong sensor - Should fail ---
-
-        let _ = execute_request(
-            &format!(
-                "/api/sensors/{}/data/ingest?key={}",
-                public_sensor.1, api_key_write
-            ),
-            Method::POST,
-            None,
-            Some(vec![data_entry.clone()]),
-            None,
-            StatusCode::UNAUTHORIZED,
-            &app,
-        )
-        .await;
-
-        // --- Ingest public sensor with invalid key - Should succeed ---
-
-        let _ = execute_request(
-            &format!(
-                "/api/sensors/{}/data/ingest?key={}",
-                public_sensor.1,
-                Uuid::new_v4()
-            ),
-            Method::POST,
-            None,
-            Some(vec![data_entry.clone()]),
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // --- Ingest various invalid data to public sensor - Should succeed ---
-
-        fn compare_payload(payload: &Value, entry: &Map<String, Value>) -> bool {
-            match (payload, entry) {
-                (Value::Object(sub_map), super_map) => {
-                    sub_map.iter().all(|(k, v)| super_map.get(k) == Some(v))
-                }
-                _ => false,
-            }
-        }
-
-        let mut req_payload = DataLoadRequestParams::default();
-        req_payload.limit = Some(1);
-        req_payload.ordering = Some(DBOrdering::DESC);
-
-        // --- Some columns invalid - should be inserted as NULLs
-
-        let payload = {
-            json!({
-                "col1": "42",
-                "col2": "56.789",
-                "col3": "42",
-            })
-        };
-
-        let _ = execute_request(
-            &format!("/api/sensors/{}/data/ingest", public_sensor.1),
-            Method::POST,
-            None,
-            Some(vec![SensorDataIngestEntry::from_json(payload, None)]),
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // Check result
-
-        let body = execute_request(
-            &format!("/api/sensors/{}/data/load", public_sensor.1),
-            Method::GET,
-            Some(req_payload.to_vector()),
-            None::<Value>,
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        let expected_result = {
-            json!({
-                "col1": null,
-                "col2": null,
-                "col3": "42",
-            })
-        };
-
-        let elm = body.as_array().unwrap().first().unwrap();
-        assert!(compare_payload(&expected_result, elm.as_object().unwrap()));
-
-        // --- All columns invalid - should be inserted as NULLs
-
-        let payload = {
-            json!({
-                "col1": "42",
-                "col2": "56.789",
-                "col3": 42,
-            })
-        };
-
-        let _ = execute_request(
-            &format!("/api/sensors/{}/data/ingest", public_sensor.1),
-            Method::POST,
-            None,
-            Some(vec![SensorDataIngestEntry::from_json(payload, None)]),
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // Check result
-
-        let body = execute_request(
-            &format!("/api/sensors/{}/data/load", public_sensor.1),
-            Method::GET,
-            Some(req_payload.to_vector()),
-            None::<Value>,
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        let expected_result = {
-            json!({
-                "col1": null,
-                "col2": null,
-                "col3": null,
-            })
-        };
-
-        let elm = body.as_array().unwrap().first().unwrap();
-        assert!(compare_payload(&expected_result, elm.as_object().unwrap()));
-
-        // --- Some invalid col names - Only col2 should be inserted correctly, rest NULL
-
-        let payload = {
-            json!({
-                "xz": 42,
-                "col2": 56.789,
-                "bv": 42,
-            })
-        };
-
-        let _ = execute_request(
-            &format!("/api/sensors/{}/data/ingest", public_sensor.1),
-            Method::POST,
-            None,
-            Some(vec![SensorDataIngestEntry::from_json(payload, None)]),
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // Check result
-
-        let body = execute_request(
-            &format!("/api/sensors/{}/data/load", public_sensor.1),
-            Method::GET,
-            Some(req_payload.to_vector()),
-            None::<Value>,
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        let expected_result = {
-            json!({
-                "col1": null,
-                "col2": 56.789,
-                "col3": null,
-            })
-        };
-
-        let elm = body.as_array().unwrap().first().unwrap();
-        assert!(compare_payload(&expected_result, elm.as_object().unwrap()));
-
-        // --- All invalid col names - Insertion should fail
-
-        let payload = {
-            json!({
-                "xz": 42,
-                "gg": 56.789,
-                "bv": 42,
-            })
-        };
-
-        let _ = execute_request(
-            &format!("/api/sensors/{}/data/ingest", public_sensor.1),
-            Method::POST,
-            None,
-            Some(vec![SensorDataIngestEntry::from_json(payload, None)]),
-            None,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &app,
-        )
-        .await;
-
-        // --- Insert multiple (valid) values at once | No custom timestamp
-
-        let amount = 10;
-
-        let mut req_payload = DataLoadRequestParams::default();
-        req_payload.limit = Some(amount);
-        req_payload.ordering = Some(DBOrdering::DESC);
-
-        let mut data_entries: Vec<SensorDataIngestEntry> = Vec::new();
-
-        for _ in 0..amount {
-            let payload = json!({
-                "col1": 99999,
-                "col2": 56.789,
-                "col3": "Hello",
-            });
-
-            data_entries.push(SensorDataIngestEntry::from_json(payload, None));
-        }
-
-        let _ = execute_request(
-            &format!("/api/sensors/{}/data/ingest", public_sensor.1),
-            Method::POST,
-            None,
-            Some(data_entries),
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // Check result
-
-        let body = execute_request(
-            &format!("/api/sensors/{}/data/load", public_sensor.1),
-            Method::GET,
-            Some(req_payload.to_vector()),
-            None::<Value>,
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // Check if tuples are inserted correctly
-        let arr = body.as_array().unwrap();
-
-        for elm in arr.iter() {
-            assert_eq!(
-                elm.as_object()
-                    .unwrap()
-                    .get("col1")
-                    .unwrap()
-                    .as_i64()
-                    .unwrap(),
-                99999
-            );
-        }
-
-        // Check if timestamp is the same for all tuples (bulk insert) -> checks first and last entry
-        let first_created_at = arr
-            .first()
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .get("created_at")
-            .unwrap();
-        let last_created_at = arr
-            .last()
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .get("created_at")
-            .unwrap();
-
-        assert_eq!(first_created_at, last_created_at);
-
-        // --- Insert multiple (valid) values at once | Custom timestamp
-
-        let delay_per_tup = 5;
-
-        let mut data_entries: Vec<SensorDataIngestEntry> = Vec::new();
-
-        for i in 0..amount {
-            let time: NaiveDateTime =
-                Utc::now().naive_utc() + chrono::Duration::milliseconds((i * delay_per_tup) as i64);
-
-            let payload = json!({
-                "col1": i,
-                "col2": 56.789,
-                "col3": "Hello",
-            });
-
-            data_entries.push(SensorDataIngestEntry::from_json(payload, Some(time)));
-        }
-
-        // Make sure the wait before pushing the data, or it will be rejected by DB (timestamps in future)
-        task::sleep(core::time::Duration::from_millis(
-            (amount * delay_per_tup) as u64,
-        ))
-        .await;
-
-        let _ = execute_request(
-            &format!("/api/sensors/{}/data/ingest", public_sensor.1),
-            Method::POST,
-            None,
-            Some(data_entries),
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // Check result
-
-        let body = execute_request(
-            &format!("/api/sensors/{}/data/load", public_sensor.1),
-            Method::GET,
-            Some(req_payload.to_vector()),
-            None::<Value>,
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-
-        // Check if tuples are inserted correctly and respecting the defined timestamp
-        for (index, elm) in body.as_array().unwrap().iter().enumerate() {
-            assert_eq!(
-                elm.as_object()
-                    .unwrap()
-                    .get("col1")
-                    .unwrap()
-                    .as_i64()
-                    .unwrap(),
-                (amount - 1 - index as i32) as i64
-            );
-        }
-    }
-
-    async fn add_bulk_dummy_data(
-        amount: u32,
-        delay_per_tup: u32,
-        sensor_id: Uuid,
-        write_key: Uuid,
-        app: &impl Service<Request, Response = ServiceResponse<BoxBody>, Error = actix_web::Error>,
-    ) {
-        let mut data_entries: Vec<SensorDataIngestEntry> = Vec::new();
-
-        for i in 0..amount {
-            let time: NaiveDateTime =
-                Utc::now().naive_utc() + chrono::Duration::milliseconds((i * delay_per_tup) as i64);
-
-            let payload = json!({
-                "col1": i,
-                "col2": 56.789,
-                "col3": "Hello",
-            });
-
-            data_entries.push(SensorDataIngestEntry::from_json(payload, Some(time)));
-        }
-
-        // Make sure the wait before pushing the data, or it will be rejected by DB (timestamps in future)
-        task::sleep(core::time::Duration::from_millis(
-            (amount * delay_per_tup) as u64,
-        ))
-        .await;
-
-        let _ = execute_request(
-            &format!("/api/sensors/{}/data/ingest?key={}", sensor_id, write_key),
-            Method::POST,
-            None,
-            Some(data_entries),
-            None,
-            StatusCode::OK,
-            &app,
-        )
-        .await;
-    }
-
-    #[sqlx::test(migrations = "../migrations", fixtures("users", "roles", "user_roles"))]
-    async fn test_delete_sensor(pool: PgPool) {
-        let (app, state) = create_test_app(pool).await;
-
-        let test_sens = create_test_sensors(&state).await;
-        let test_keys = create_test_api_keys(&state).await;
-
-        let target_sensor_own = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor")
-            .unwrap();
-        let target_sensor_allowed = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor2")
-            .unwrap();
-        let target_sensor_not_allowed = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor4")
-            .unwrap();
-        let public_sensor = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor5")
-            .unwrap();
 
         // --- Delete ALL allowed (his own) sensor data as john with key - Should succeed ---
 
         let api_key_read = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_own.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.johns_sensor.id
                     && k.operation == DBOperation::READ
             })
             .unwrap()
@@ -768,17 +177,20 @@ pub mod tests {
         let api_key_write = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_own.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.johns_sensor.id
                     && k.operation == DBOperation::WRITE
             })
             .unwrap()
             .id;
 
         let amount = 10;
-        let tup_delay = 100;
+        let tup_delay: usize = 100;
 
-        add_bulk_dummy_data(amount, 5, target_sensor_own.1, api_key_write, &app).await;
+        test_sens
+            .johns_sensor
+            .add_incrementing_sensor_data(amount, 0, 5, false, Some(api_key_write), &app)
+            .await;
 
         let delete_request = SensorDataDeletionParams {
             key: Some(api_key_write),
@@ -790,23 +202,23 @@ pub mod tests {
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.johns_sensor.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
             None,
-            StatusCode::OK,
+            StatusCode::NO_CONTENT,
             &app,
         )
         .await;
 
         // Check if all values were deleted
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -820,12 +232,15 @@ pub mod tests {
 
         // --- Delete SOME [open range] allowed (his own) sensor data as john with key - Should succeed ---
 
-        let time_start: NaiveDateTime = Utc::now().naive_utc();
+        let payloads = test_sens
+            .johns_sensor
+            .add_incrementing_sensor_data(amount, 0, tup_delay as u64, false, Some(api_key_write), &app)
+            .await;
 
-        add_bulk_dummy_data(amount, tup_delay, target_sensor_own.1, api_key_write, &app).await;
-
-        let delete_threshold: NaiveDateTime =
-            time_start + chrono::Duration::milliseconds((amount / 2 * tup_delay) as i64);
+        let delete_threshold = NaiveDateTime::parse_from_str(
+            payloads[(amount / 2) - 1]["timestamp"].as_str().unwrap(),
+            TIMESTAMP_FORMAT,
+        ).unwrap();
 
         let delete_request = SensorDataDeletionParams {
             key: Some(api_key_write),
@@ -837,24 +252,25 @@ pub mod tests {
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.johns_sensor.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
             None,
-            StatusCode::OK,
+            StatusCode::NO_CONTENT,
             &app,
         )
         .await;
 
         // Check results - Get all values and check if only the specified values where deleted! [half values from end]
+        // 5,6,7,8,9 [DESC timestamp]
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.ordering = Some(DBOrdering::DESC);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -866,47 +282,65 @@ pub mod tests {
 
         let res_arr = body.as_array().unwrap();
 
-        assert_eq!(res_arr.len(), (amount / 2) as usize);
+        assert_eq!(res_arr.len(), amount / 2);
 
         for (index, elm) in body.as_array().unwrap().iter().enumerate() {
             assert_eq!(
                 elm.as_object()
                     .unwrap()
-                    .get("col1")
+                    .get(
+                        test_sens
+                            .public
+                            .columns
+                            .iter()
+                            .find(|e| e.val_type == ColumnType::INT)
+                            .unwrap()
+                            .name
+                            .0
+                            .as_str()
+                    )
                     .unwrap()
                     .as_i64()
                     .unwrap(),
-                (amount - 1 - amount / 2 - index as u32) as i64
+                (amount / 2 + index) as i64
             );
         }
 
         // --- Delete SOME [closed range] allowed (his own) sensor data as john with key - Should succeed ---
 
-        let time_start: NaiveDateTime = Utc::now().naive_utc();
+        let delete_threshold_to = NaiveDateTime::parse_from_str(
+            payloads[amount - 1]["timestamp"].as_str().unwrap(),
+            TIMESTAMP_FORMAT,
+        ).unwrap();
 
-        add_bulk_dummy_data(10, tup_delay, target_sensor_own.1, api_key_write, &app).await;
+        let payloads = test_sens
+            .johns_sensor
+            .add_incrementing_sensor_data(amount, amount, 2 * tup_delay as u64, false, Some(api_key_write), &app)
+            .await;
 
-        // to/from are inclusive (here)!
-        let delete_to: NaiveDateTime = time_start
-            + chrono::Duration::milliseconds(((amount - 2 - 1) * tup_delay) as i64)
-            + chrono::Duration::milliseconds((tup_delay / 2) as i64); // Additional delay for consistency
+        // 5,6,7,8,9 || 10,11,12,13,14,15,16,17,18,19 [DESC timestamp]
+
+        let delete_threshold_from = NaiveDateTime::parse_from_str(
+            payloads[(amount / 2) - 1]["timestamp"].as_str().unwrap(),
+            TIMESTAMP_FORMAT,
+        ).unwrap();
 
         let delete_request = SensorDataDeletionParams {
             key: Some(api_key_write),
-            from: Some(time_start), // Does only remove new values
-            to: Some(delete_to),
-            to_inclusive: None,
-            from_inclusive: None,
+            from: Some(delete_threshold_from), // Does only remove half of new values
+            to: Some(delete_threshold_to),
+            to_inclusive: Some(false), // Don't delete last entry of first batch
+            from_inclusive: Some(true),
             purge: Some(false),
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.johns_sensor.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
             None,
-            StatusCode::OK,
+            StatusCode::NO_CONTENT,
             &app,
         )
         .await;
@@ -914,7 +348,7 @@ pub mod tests {
         // Check results - Get all values and check if only the specified values where deleted!
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -926,32 +360,32 @@ pub mod tests {
 
         let res_arr = body.as_array().unwrap();
 
-        assert_eq!(res_arr.len(), 2 + (amount / 2) as usize); // Old and new values
+        // 5,6,7,8,9 || Deleted || 15,16,17,18,19 [DESC timestamp]
+        assert_eq!(res_arr.len(), amount);
 
         for (index, elm) in res_arr.iter().enumerate() {
-            if index < 2 {
-                //New values (starting from last idx)
-                assert_eq!(
-                    elm.as_object()
-                        .unwrap()
-                        .get("col1")
-                        .unwrap()
-                        .as_i64()
-                        .unwrap(),
-                    (amount - 1 - index as u32) as i64
-                );
-            } else {
-                // Old values starting from amount/2 index
-                assert_eq!(
-                    elm.as_object()
-                        .unwrap()
-                        .get("col1")
-                        .unwrap()
-                        .as_i64()
-                        .unwrap(),
-                    (amount / 2 - 1 + 2 - index as u32) as i64
-                );
-            }
+            let checked_index = if index >= amount / 2 { amount + index } else { amount / 2 + index };
+            println!("{}", elm);
+
+            assert_eq!(
+                elm.as_object()
+                    .unwrap()
+                    .get(
+                        test_sens
+                            .public
+                            .columns
+                            .iter()
+                            .find(|e| e.val_type == ColumnType::INT)
+                            .unwrap()
+                            .name
+                            .0
+                            .as_str()
+                    )
+                    .unwrap()
+                    .as_i64()
+                    .unwrap(),
+                checked_index as i64
+            );
         }
 
         // --- Delete allowed sensor data as john with key - Should succeed ---
@@ -959,8 +393,8 @@ pub mod tests {
         let api_key_write = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_allowed.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.annes_sensor.id
                     && k.operation == DBOperation::WRITE
             })
             .unwrap()
@@ -976,12 +410,12 @@ pub mod tests {
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", target_sensor_allowed.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.annes_sensor.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
             None,
-            StatusCode::OK,
+            StatusCode::NO_CONTENT,
             &app,
         )
         .await;
@@ -991,8 +425,8 @@ pub mod tests {
         let api_key_read = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_allowed.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.annes_sensor.id
                     && k.operation == DBOperation::READ
             })
             .unwrap()
@@ -1008,12 +442,12 @@ pub mod tests {
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", target_sensor_allowed.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.annes_sensor.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
             None,
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             &app,
         )
         .await;
@@ -1030,12 +464,12 @@ pub mod tests {
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", target_sensor_not_allowed.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.inaccessible.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
             None,
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             &app,
         )
         .await;
@@ -1052,7 +486,7 @@ pub mod tests {
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", target_sensor_not_allowed.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.inaccessible.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
@@ -1070,7 +504,7 @@ pub mod tests {
             Some(SensorDataDeletionParams::default().to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::NOT_FOUND,
             &app,
         )
         .await;
@@ -1087,12 +521,12 @@ pub mod tests {
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", public_sensor.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.public.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
             None,
-            StatusCode::OK,
+            StatusCode::NO_CONTENT,
             &app,
         )
         .await;
@@ -1109,12 +543,12 @@ pub mod tests {
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", public_sensor.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.public.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
             None,
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             &app,
         )
         .await;
@@ -1131,12 +565,12 @@ pub mod tests {
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", public_sensor.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.public.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
             None,
-            StatusCode::OK,
+            StatusCode::NO_CONTENT,
             &app,
         )
         .await;
@@ -1153,49 +587,35 @@ pub mod tests {
         };
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/delete", public_sensor.1),
+            &format!("/api/sensors/{}/data/delete", test_sens.public.id),
             Method::DELETE,
             Some(delete_request.to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             &app,
         )
         .await;
     }
 
-    #[sqlx::test(migrations = "../migrations", fixtures("users", "roles", "user_roles"))]
-    async fn test_get_data_sensor(pool: PgPool) {
-        let (app, state) = create_test_app(pool).await;
+    sensor_variant_tests!(
+        test_get_data_sensor, test_get_data_sensor_grouped => test_get_data_sensor_body,
+        fixtures("users", "roles", "user_roles")
+    );
 
-        let test_sens = create_test_sensors(&state).await;
+    async fn test_get_data_sensor_body(app: impl Service<Request, Response=ServiceResponse<BoxBody>, Error=actix_web::Error>,
+                                       state: AppState, test_sens: TestSensors) {
         let test_keys = create_test_api_keys(&state).await;
 
-        let target_sensor_own = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor")
-            .unwrap();
-        let target_sensor_allowed = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor2")
-            .unwrap();
-        let target_sensor_not_allowed = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor4")
-            .unwrap();
-        let public_sensor = test_sens
-            .iter()
-            .find(|(name, _)| name == "MySensor5")
-            .unwrap();
+        let mut req_payload = DataLoadRequestParams::default_asc();
+        req_payload.ordering = Some(DBOrdering::ASC);
 
-        let mut req_payload = DataLoadRequestParams::default();
+        fn compare_floats_with_epsilon(a: f64, b: f64, epsilon: f64) -> bool {
+            (a - b).abs() < epsilon
+        }
 
         fn compare_payload(payload: &Value, entry: &Map<String, Value>) -> bool {
             let epsilon = 1e-5;
-
-            fn compare_floats_with_epsilon(a: f64, b: f64, epsilon: f64) -> bool {
-                (a - b).abs() < epsilon
-            }
 
             match (payload, entry) {
                 // When payload is an Object (Map), compare recursively
@@ -1233,13 +653,11 @@ pub mod tests {
         let mut payloads: Vec<Value> = Vec::new();
 
         for i in 0..10 {
-            let payload = {
-                json!({
-                    "col1": i,
-                    "col2": 1.11 * i as f64,
-                    "col3": format!("Hallo_{}", "o".repeat(10 - i)),
-                })
-            };
+            let payload = test_sens.public.generate_sensor_data(
+                Some(json!(1.11 * i as f64)),
+                Some(json!(i)),
+                Some(json!(format!("Hallo_{}", "o".repeat(10 - i)))),
+            );
 
             payloads.push(payload);
         }
@@ -1251,8 +669,8 @@ pub mod tests {
         let api_key_write = test_keys
             .iter()
             .find(|k| {
-                k.user_id == john().id
-                    && k.sensor_id == target_sensor_own.1
+                k.user_id == JOHN.id
+                    && k.sensor_id == test_sens.johns_sensor.id
                     && k.operation == DBOperation::WRITE
             })
             .unwrap()
@@ -1262,7 +680,7 @@ pub mod tests {
             let entry = SensorDataIngestEntry::from_json(payload.clone(), None);
 
             execute_request(
-                &format!("/api/sensors/{}/data/ingest", target_sensor_own.1),
+                &format!("/api/sensors/{}/data/ingest", test_sens.johns_sensor.id),
                 Method::POST,
                 Some(vec![("key".to_string(), api_key_write.to_string())]),
                 Some(vec![entry]),
@@ -1288,8 +706,8 @@ pub mod tests {
         let api_key_read = test_keys
             .iter()
             .find(|key| {
-                key.sensor_id == target_sensor_own.1
-                    && key.user_id == john().id
+                key.sensor_id == test_sens.johns_sensor.id
+                    && key.user_id == JOHN.id
                     && key.operation == DBOperation::READ
             })
             .unwrap()
@@ -1297,7 +715,7 @@ pub mod tests {
         req_payload.key = Some(api_key_read);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1322,12 +740,12 @@ pub mod tests {
 
         // --- Perform various allowed data retrievals to check correctness of data ---
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.limit = Some(5);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1341,13 +759,13 @@ pub mod tests {
 
         // Get the first (oldest) element
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.limit = Some(1);
         req_payload.ordering = Some(DBOrdering::ASC);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1369,13 +787,13 @@ pub mod tests {
 
         // Get the last (newest) element
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.limit = Some(1);
         req_payload.ordering = Some(DBOrdering::DESC);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1397,14 +815,24 @@ pub mod tests {
 
         // Get last elements in custom order [col3]
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.limit = Some(1);
         req_payload.ordering = Some(DBOrdering::DESC);
-        req_payload.order_col = Some("col3".to_string());
+        req_payload.order_col = Some(SanitizedString(
+            test_sens
+                .public
+                .columns
+                .iter()
+                .find(|e| e.val_type == ColumnType::STRING)
+                .unwrap()
+                .name
+                .0
+                .clone(),
+        ));
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1426,13 +854,14 @@ pub mod tests {
 
         // Get the first 5 elements based on time
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
+        req_payload.ordering = Some(DBOrdering::ASC);
         req_payload.key = Some(api_key_read);
         req_payload.from = Some(time_start);
         req_payload.to = Some(time_between);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1454,13 +883,14 @@ pub mod tests {
         }
 
         // Get the last 5 elements based on time
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
+        req_payload.ordering = Some(DBOrdering::ASC);
         req_payload.key = Some(api_key_read);
         req_payload.from = Some(time_between);
         req_payload.to = Some(time_end);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1484,7 +914,7 @@ pub mod tests {
 
         // All together, last 3 elements (of 5) desc
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.limit = Some(3);
         req_payload.ordering = Some(DBOrdering::DESC);
@@ -1492,7 +922,7 @@ pub mod tests {
         req_payload.to = Some(time_end);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1515,15 +945,23 @@ pub mod tests {
 
         // Only return col1 as result (+time)
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let target_col = test_sens
+            .public
+            .columns
+            .iter()
+            .find(|e| e.val_type == ColumnType::INT)
+            .unwrap()
+            .name
+            .clone();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
-        req_payload.cols = Some(vec![DataLoadRequestColumns {
-            name: "col1".to_string(),
+        req_payload.cols = Some(vec![DataLoadRequestColumn {
+            name: target_col.clone(),
             aggregation: None,
         }]);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1534,184 +972,275 @@ pub mod tests {
         .await;
 
         for elm in body.as_array().unwrap().iter() {
-            assert!(
-                elm.as_object().unwrap().contains_key("col1")
-                    && elm.as_object().unwrap().contains_key(TIME_COL_NAME)
-                    && elm.as_object().unwrap().len() == 2
-            );
+            assert!(elm.as_object().unwrap().contains_key(TIME_COL_NAME));
+            assert!(elm.as_object().unwrap().contains_key(&target_col.0));
+            assert_eq!(elm.as_object().unwrap().len(), 2);
         }
 
         // Return invalid col -> Error
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
-        req_payload.cols = Some(vec![DataLoadRequestColumns {
-            name: "col5".to_string(),
+        req_payload.cols = Some(vec![DataLoadRequestColumn {
+            name: SanitizedString("col5".to_string()),
             aggregation: None,
         }]);
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             &app,
         )
         .await;
 
         // Return no cols -> Error
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.cols = Some(Vec::new());
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             &app,
         )
         .await;
 
         // Return aggregated col but not specifying time grouping -> Error
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
-        req_payload.cols = Some(vec![DataLoadRequestColumns {
-            name: "col1".to_string(),
+        req_payload.cols = Some(vec![DataLoadRequestColumn {
+            name: test_sens
+                .public
+                .columns
+                .iter()
+                .find(|e| e.val_type == ColumnType::INT)
+                .unwrap()
+                .name
+                .clone(),
             aggregation: Some(DBAggregation::SUM),
         }]);
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             &app,
         )
         .await;
 
         // Specify time grouping but no aggregated cols -> Error
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.time_grouping = Some(1);
-        req_payload.cols = Some(vec![DataLoadRequestColumns {
-            name: "col1".to_string(),
+        req_payload.cols = Some(vec![DataLoadRequestColumn {
+            name: test_sens
+                .public
+                .columns
+                .iter()
+                .find(|e| e.val_type == ColumnType::INT)
+                .unwrap()
+                .name
+                .clone(),
             aggregation: None,
         }]);
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             &app,
         )
         .await;
 
         // Specify time grouping but no aggregated cols (default cols) -> Error
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.time_grouping = Some(1);
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             &app,
         )
         .await;
 
         // Mixed aggregated and non-aggregated cols -> Error
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.cols = Some(vec![
-            DataLoadRequestColumns {
-                name: "col1".to_string(),
+            DataLoadRequestColumn {
+                name: test_sens
+                    .public
+                    .columns
+                    .iter()
+                    .find(|e| e.val_type == ColumnType::INT)
+                    .unwrap()
+                    .name
+                    .clone(),
                 aggregation: Some(DBAggregation::SUM),
             },
-            DataLoadRequestColumns {
-                name: "col2".to_string(),
+            DataLoadRequestColumn {
+                name: test_sens
+                    .public
+                    .columns
+                    .iter()
+                    .find(|e| e.val_type == ColumnType::FLOAT)
+                    .unwrap()
+                    .name
+                    .clone(),
                 aggregation: None,
             },
         ]);
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             &app,
         )
         .await;
 
         // Invalid aggregations -> Error
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
-        req_payload.cols = Some(vec![DataLoadRequestColumns {
-            name: "col3".to_string(),
+        req_payload.cols = Some(vec![DataLoadRequestColumn {
+            name: test_sens
+                .public
+                .columns
+                .iter()
+                .find(|e| e.val_type == ColumnType::STRING)
+                .unwrap()
+                .name
+                .clone(),
             aggregation: Some(DBAggregation::SUM),
         }]);
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             &app,
         )
         .await;
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
-        req_payload.cols = Some(vec![DataLoadRequestColumns {
-            name: "col3".to_string(),
+        req_payload.cols = Some(vec![DataLoadRequestColumn {
+            name: test_sens
+                .public
+                .columns
+                .iter()
+                .find(|e| e.val_type == ColumnType::STRING)
+                .unwrap()
+                .name
+                .clone(),
             aggregation: Some(DBAggregation::AVG),
         }]);
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
+            &app,
+        )
+        .await;
+
+        // Unknown aggregation in the query -> Bad request
+
+        let int_col_name = test_sens
+            .public
+            .columns
+            .iter()
+            .find(|e| e.val_type == ColumnType::INT)
+            .unwrap()
+            .name
+            .clone();
+
+        let mut req_payload = DataLoadRequestParams::default_asc();
+        req_payload.key = Some(api_key_read);
+        req_payload.time_grouping = Some(100);
+        let mut query = req_payload.to_vector();
+        query.push(("cols".to_string(), format!("{}.foo", int_col_name.0)));
+
+        let _ = execute_request(
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
+            Method::GET,
+            Some(query),
+            None::<Value>,
+            None,
+            StatusCode::BAD_REQUEST,
+            &app,
+        )
+        .await;
+
+        // Aggregations are case-insensitive
+
+        let mut query = req_payload.to_vector();
+        query.push(("cols".to_string(), format!("{}.sum", int_col_name.0)));
+
+        let _ = execute_request(
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
+            Method::GET,
+            Some(query),
+            None::<Value>,
+            None,
+            StatusCode::OK,
             &app,
         )
         .await;
 
         // Only return col1 aggregated + time col
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.time_grouping = Some(100);
-        req_payload.cols = Some(vec![DataLoadRequestColumns {
-            name: "col1".to_string(),
+        req_payload.cols = Some(vec![DataLoadRequestColumn {
+            name: test_sens
+                .public
+                .columns
+                .iter()
+                .find(|e| e.val_type == ColumnType::INT)
+                .unwrap()
+                .name
+                .clone(),
             aggregation: Some(DBAggregation::SUM),
         }]);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1725,7 +1254,20 @@ pub mod tests {
 
         let col1_sum: i64 = payloads
             .iter()
-            .filter_map(|item| item.get("col1").and_then(Value::as_i64))
+            .filter_map(|item| {
+                item.get(
+                    test_sens
+                        .public
+                        .columns
+                        .iter()
+                        .find(|e| e.val_type == ColumnType::INT)
+                        .unwrap()
+                        .name
+                        .0
+                        .as_str(),
+                )
+                .and_then(Value::as_i64)
+            })
             .sum();
 
         assert_eq!(elm.len(), 1);
@@ -1734,7 +1276,17 @@ pub mod tests {
                 .unwrap()
                 .as_object()
                 .unwrap()
-                .get("col1")
+                .get(
+                    test_sens
+                        .public
+                        .columns
+                        .iter()
+                        .find(|e| e.val_type == ColumnType::INT)
+                        .unwrap()
+                        .name
+                        .0
+                        .as_str()
+                )
                 .unwrap()
                 .as_i64()
                 .unwrap(),
@@ -1743,26 +1295,47 @@ pub mod tests {
 
         // Test various aggregations
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.time_grouping = Some(100);
         req_payload.cols = Some(vec![
-            DataLoadRequestColumns {
-                name: "col1".to_string(),
+            DataLoadRequestColumn {
+                name: test_sens
+                    .public
+                    .columns
+                    .iter()
+                    .find(|e| e.val_type == ColumnType::INT)
+                    .unwrap()
+                    .name
+                    .clone(),
                 aggregation: Some(DBAggregation::MIN),
             },
-            DataLoadRequestColumns {
-                name: "col2".to_string(),
+            DataLoadRequestColumn {
+                name: test_sens
+                    .public
+                    .columns
+                    .iter()
+                    .find(|e| e.val_type == ColumnType::FLOAT)
+                    .unwrap()
+                    .name
+                    .clone(),
                 aggregation: Some(DBAggregation::MIN),
             },
-            DataLoadRequestColumns {
-                name: "col3".to_string(),
+            DataLoadRequestColumn {
+                name: test_sens
+                    .public
+                    .columns
+                    .iter()
+                    .find(|e| e.val_type == ColumnType::STRING)
+                    .unwrap()
+                    .name
+                    .clone(),
                 aggregation: Some(DBAggregation::MIN),
             },
         ]);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1780,48 +1353,68 @@ pub mod tests {
             .as_object()
             .unwrap();
 
+        let target_col_2 = test_sens
+            .public
+            .columns
+            .iter()
+            .find(|e| e.val_type == ColumnType::FLOAT)
+            .unwrap()
+            .name
+            .clone();
+        let target_col_3 = test_sens
+            .public
+            .columns
+            .iter()
+            .find(|e| e.val_type == ColumnType::STRING)
+            .unwrap()
+            .name
+            .clone();
         let col1_min: i64 = payloads
             .iter()
-            .filter_map(|item| item.get("col1").and_then(Value::as_i64))
+            .filter_map(|item| item.get(&target_col.0).and_then(Value::as_i64))
             .min()
             .unwrap();
         let col2_min: f64 = payloads
             .iter()
-            .filter_map(|item| item.get("col2").and_then(Value::as_f64))
+            .filter_map(|item| item.get(&target_col_2.0).and_then(Value::as_f64))
             .filter(|&val| !val.is_nan()) // Exclude NaN values
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Greater))
             .unwrap();
         let col3_min: String = payloads
             .iter()
-            .filter_map(|item| item.get("col3").and_then(Value::as_str))
+            .filter_map(|item| item.get(&target_col_3.0).and_then(Value::as_str))
             .map(|s| s.to_string())
             .min()
             .unwrap();
 
-        assert_eq!(elm.get("col1").unwrap().as_i64().unwrap(), col1_min);
-        assert_eq!(elm.get("col2").unwrap().as_f64().unwrap(), col2_min);
-        assert_eq!(elm.get("col3").unwrap().as_str().unwrap(), col3_min);
+        assert_eq!(elm.get(&target_col.0).unwrap().as_i64().unwrap(), col1_min);
+        assert!(compare_floats_with_epsilon(
+            elm.get(&target_col_2.0).unwrap().as_f64().unwrap(),
+            col2_min,
+            1e-5
+        ));
+        assert_eq!(elm.get(&target_col_3.0).unwrap().as_str().unwrap(), col3_min);
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.time_grouping = Some(100);
         req_payload.cols = Some(vec![
-            DataLoadRequestColumns {
-                name: "col1".to_string(),
+            DataLoadRequestColumn {
+                name: target_col.clone(),
                 aggregation: Some(DBAggregation::AVG),
             },
-            DataLoadRequestColumns {
-                name: "col2".to_string(),
+            DataLoadRequestColumn {
+                name: target_col_2.clone(),
                 aggregation: Some(DBAggregation::SUM),
             },
-            DataLoadRequestColumns {
-                name: "col3".to_string(),
+            DataLoadRequestColumn {
+                name: target_col_3.clone(),
                 aggregation: Some(DBAggregation::COUNT),
             },
         ]);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1841,19 +1434,27 @@ pub mod tests {
 
         let (sum, count): (f64, i32) = payloads
             .iter()
-            .filter_map(|item| item.get("col1").and_then(Value::as_f64))
+            .filter_map(|item| item.get(&target_col.0).and_then(Value::as_f64))
             .fold((0.0, 0), |(sum, count), val| (sum + val, count + 1));
         let col1_avg = sum / count as f64;
         let (col2_sum, _): (f64, i32) = payloads
             .iter()
-            .filter_map(|item| item.get("col2").and_then(Value::as_f64))
+            .filter_map(|item| item.get(&target_col_2.0).and_then(Value::as_f64))
             .fold((0.0, 0), |(sum, count), val| (sum + val, count + 1));
         let col3_count = payloads.len();
 
-        assert_eq!(elm.get("col1").unwrap().as_f64().unwrap(), col1_avg);
-        assert_eq!(elm.get("col2").unwrap().as_f64().unwrap(), col2_sum);
+        assert!(compare_floats_with_epsilon(
+            elm.get(&target_col.0).unwrap().as_f64().unwrap(),
+            col1_avg,
+            1e-5
+        ));
+        assert!(compare_floats_with_epsilon(
+            elm.get(&target_col_2.0).unwrap().as_f64().unwrap(),
+            col2_sum,
+            1e-5
+        ));
         assert_eq!(
-            elm.get("col3").unwrap().as_i64().unwrap(),
+            elm.get(&target_col_3.0).unwrap().as_i64().unwrap(),
             col3_count as i64
         );
 
@@ -1866,7 +1467,7 @@ pub mod tests {
             let entry = SensorDataIngestEntry::from_json(payload.clone(), None);
 
             execute_request(
-                &format!("/api/sensors/{}/data/ingest", target_sensor_own.1),
+                &format!("/api/sensors/{}/data/ingest", test_sens.johns_sensor.id),
                 Method::POST,
                 Some(vec![("key".to_string(), api_key_write.to_string())]),
                 Some(vec![entry]),
@@ -1879,12 +1480,12 @@ pub mod tests {
 
         // First, get all data to check expected bucket count
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.limit = Some(100);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1925,18 +1526,18 @@ pub mod tests {
 
         // Now get aggregated data
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.ordering = Some(DBOrdering::DESC);
-        req_payload.order_col = Some("col1".to_string());
+        req_payload.order_col = Some(target_col.clone());
         req_payload.time_grouping = Some(1);
-        req_payload.cols = Some(vec![DataLoadRequestColumns {
-            name: "col1".to_string(),
+        req_payload.cols = Some(vec![DataLoadRequestColumn {
+            name: target_col.clone(),
             aggregation: Some(DBAggregation::COUNT),
         }]);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -1956,7 +1557,17 @@ pub mod tests {
                 .unwrap()
                 .as_object()
                 .unwrap()
-                .get("col1")
+                .get(
+                    test_sens
+                        .public
+                        .columns
+                        .iter()
+                        .find(|e| e.val_type == ColumnType::INT)
+                        .unwrap()
+                        .name
+                        .0
+                        .as_str()
+                )
                 .unwrap(),
             buckets
                 .iter()
@@ -1971,7 +1582,7 @@ pub mod tests {
 
         for elm in arr.iter() {
             let obj = elm.as_object().unwrap();
-            let count = obj.get("col1").unwrap().as_i64().unwrap();
+            let count = obj.get(&target_col.0).unwrap().as_i64().unwrap();
 
             total_elms += count;
 
@@ -1984,18 +1595,18 @@ pub mod tests {
 
         // Check if time predicate still works with aggregation [only consider half of the values]
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(api_key_read);
         req_payload.to = Some(time_end); // This contains only half of the values
         req_payload.ordering = Some(DBOrdering::DESC);
         req_payload.time_grouping = Some(1);
-        req_payload.cols = Some(vec![DataLoadRequestColumns {
-            name: "col1".to_string(),
+        req_payload.cols = Some(vec![DataLoadRequestColumn {
+            name: target_col,
             aggregation: Some(DBAggregation::COUNT),
         }]);
 
         let body = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_own.1),
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -2028,13 +1639,13 @@ pub mod tests {
 
         // --- Get allowed sensor data with valid key (john) - Should succeed ---
 
-        let mut req_payload = DataLoadRequestParams::default();
+        let mut req_payload = DataLoadRequestParams::default_asc();
         req_payload.key = Some(
             test_keys
                 .iter()
                 .find(|k| {
-                    k.user_id == john().id
-                        && k.sensor_id == target_sensor_allowed.1
+                    k.user_id == JOHN.id
+                        && k.sensor_id == test_sens.annes_sensor.id
                         && k.operation == DBOperation::READ
                 })
                 .unwrap()
@@ -2042,7 +1653,7 @@ pub mod tests {
         );
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_allowed.1),
+            &format!("/api/sensors/{}/data/load", test_sens.annes_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -2055,12 +1666,12 @@ pub mod tests {
         // --- Get not allowed sensor data with valid key (john) of wrong sensor - Should fail ---
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_not_allowed.1),
+            &format!("/api/sensors/{}/data/load", test_sens.inaccessible.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             &app,
         )
         .await;
@@ -2071,8 +1682,8 @@ pub mod tests {
             test_keys
                 .iter()
                 .find(|k| {
-                    k.user_id == john().id
-                        && k.sensor_id == target_sensor_allowed.1
+                    k.user_id == JOHN.id
+                        && k.sensor_id == test_sens.annes_sensor.id
                         && k.operation == DBOperation::WRITE
                 })
                 .unwrap()
@@ -2080,12 +1691,12 @@ pub mod tests {
         );
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_allowed.1),
+            &format!("/api/sensors/{}/data/load", test_sens.annes_sensor.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             &app,
         )
         .await;
@@ -2096,10 +1707,10 @@ pub mod tests {
         let _ = execute_request(
             &format!("/api/sensors/{}/data/load", Uuid::new_v4()),
             Method::GET,
-            Some(DataLoadRequestParams::default().to_vector()),
+            Some(DataLoadRequestParams::default_asc().to_vector()),
             None::<Value>,
             None,
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::NOT_FOUND,
             &app,
         )
         .await;
@@ -2107,7 +1718,7 @@ pub mod tests {
         // --- Get non-public sensor data without key - Should fail ---
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", target_sensor_not_allowed.1),
+            &format!("/api/sensors/{}/data/load", test_sens.inaccessible.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -2120,7 +1731,7 @@ pub mod tests {
         // --- Get public sensor data without key - Should succeed ---
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", public_sensor.1),
+            &format!("/api/sensors/{}/data/load", test_sens.public.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -2136,8 +1747,8 @@ pub mod tests {
             test_keys
                 .iter()
                 .find(|k| {
-                    k.user_id == john().id
-                        && k.sensor_id == target_sensor_allowed.1
+                    k.user_id == JOHN.id
+                        && k.sensor_id == test_sens.annes_sensor.id
                         && k.operation == DBOperation::WRITE
                 })
                 .unwrap()
@@ -2145,12 +1756,12 @@ pub mod tests {
         );
 
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", public_sensor.1),
+            &format!("/api/sensors/{}/data/load", test_sens.public.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
             None,
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             &app,
         )
         .await;
@@ -2159,7 +1770,7 @@ pub mod tests {
 
         req_payload.key = Some(Uuid::new_v4());
         let _ = execute_request(
-            &format!("/api/sensors/{}/data/load", public_sensor.1),
+            &format!("/api/sensors/{}/data/load", test_sens.public.id),
             Method::GET,
             Some(req_payload.to_vector()),
             None::<Value>,
@@ -2168,5 +1779,72 @@ pub mod tests {
             &app,
         )
         .await;
+
+        // --- SQL injection via order_col: inject payload into ORDER BY clause - Should fail ---
+
+        let mut req_payload = DataLoadRequestParams::default_asc();
+        req_payload.key = Some(api_key_read);
+        req_payload.ordering = Some(DBOrdering::DESC);
+        req_payload.order_col = Some(SanitizedString(
+            "col1; DROP TABLE sensor_schema; --".to_string(),
+        ));
+
+        let _ = execute_request(
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
+            Method::GET,
+            Some(req_payload.to_vector()),
+            None::<Value>,
+            None,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &app,
+        )
+        .await;
+
+        // --- order_col referencing a column that does not exist - Should fail ---
+
+        let mut req_payload = DataLoadRequestParams::default_asc();
+        req_payload.key = Some(api_key_read);
+        req_payload.ordering = Some(DBOrdering::ASC);
+        req_payload.order_col = Some(SanitizedString("nonexistent_column".to_string()));
+
+        let _ = execute_request(
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
+            Method::GET,
+            Some(req_payload.to_vector()),
+            None::<Value>,
+            None,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &app,
+        )
+        .await;
+
+        // --- Test query with mixed case parameters treated by the case-insensitive query params - Should succeed ---
+
+        let raw_params = vec![
+            ("kEy".to_string(), api_key_read.to_string()),
+            ("LIMIT".to_string(), "1".to_string()),
+            ("ordering".to_string(), "DeSC".to_string()),
+        ];
+
+        let body = execute_request(
+            &format!("/api/sensors/{}/data/load", test_sens.johns_sensor.id),
+            Method::GET,
+            Some(raw_params),
+            None::<Value>,
+            None,
+            StatusCode::OK,
+            &app,
+        )
+        .await;
+
+        assert!(compare_payload(
+            payloads.last().unwrap(),
+            body.as_array()
+                .unwrap()
+                .first()
+                .unwrap()
+                .as_object()
+                .unwrap()
+        ));
     }
 }

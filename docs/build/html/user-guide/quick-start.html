@@ -5,10 +5,10 @@
     <meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="index" title="Index" href="../genindex.html"><link rel="search" title="Search" href="../search.html"><link rel="next" title="SensBee Management Interface" href="sbmi.html"><link rel="prev" title="Welcome to SensBee - Sensor Data Backend!" href="../index.html">
 
-    <!-- Generated with Sphinx 8.2.3 and Furo 2025.09.25 -->
+    <!-- Generated with Sphinx 8.2.3 and Furo 2025.12.19 -->
         <title>Quick Start Guide - SensBee - Sensor Database Engine documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=d111a655" />
-    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=580074bf" />
+    <link rel="stylesheet" type="text/css" href="../_static/styles/furo.css?v=7bdb33bb" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/furo-extensions.css?v=8dab3a3b" />
     
@@ -219,6 +219,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../references/user.html">User</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/roles.html">Roles</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/sensor.html">Sensors</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references/sensor-groups.html">Sensor Groups</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/data-transformer.html">Data Transformer</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/event-system.html">Event System</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../references/arch.html">Architecture</a></li>
@@ -266,10 +267,10 @@
 For a detailed component overview consult the <a class="reference internal" href="../references/arch.html#ref-arch"><span class="std std-ref">Architecture</span></a> documentation page.</p>
 <section id="preamble">
 <h2>Preamble<a class="headerlink" href="#preamble" title="Link to this heading">¶</a></h2>
-<p>According to the <a class="reference internal" href="../references/auth.html#ref-auth"><span class="std std-ref">Authentication &amp; Authorization</span></a> section, SensBee uses OIDC to authenticate users. This requires to setup custom OIDC provider.</p>
+<p>According to the <a class="reference internal" href="../references/auth.html#ref-auth"><span class="std std-ref">Authentication &amp; Authorization</span></a> section, SensBee uses OIDC to authenticate users. For production deployments, this requires the setup of a custom OIDC provider.</p>
 <p>For quick-start purpose, we offer a ‘development’ mode which creates a default admin user during startup, according to the specified <cite>root_user_email</cite> field in the <a class="reference internal" href="../references/config.html#config"><span class="std std-ref">Server Configuration</span></a>.
 All login requests with this user will automatically result in a successful login, without requiring to provide further authentication parameters.
-This allows to try out the SensBee system before setting up OIDC provider for the deployment during production.</p>
+This allows to try out the SensBee system before setting up an OIDC provider for the deployment during production.</p>
 </section>
 <section id="getting-the-setup-up-and-running">
 <h2>Getting the setup up and running<a class="headerlink" href="#getting-the-setup-up-and-running" title="Link to this heading">¶</a></h2>

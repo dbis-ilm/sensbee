@@ -129,16 +129,21 @@ async fn log_event_db_relay(state: AppState, mut rx: UnboundedReceiver<LogEvent>
                             event.channel = LOG_EVENTS_GENERAL_CHANNEL,
                             otel.kind = "CONSUMER",
                         );
-                        span.set_parent(parent_otel_ctx);
-                        let _guard = span.enter();
-
-                        let mut tx = state.db.begin().await.unwrap();
+                        let _guard;
+                        if span.set_parent(parent_otel_ctx).is_ok() {
+                            _guard = span.enter();
+                        }
 
                         // Check if current filter config drops the event
                         if !default_filter(&evt){
                             debug!("[LES] {:?} dropped due to current filter config", evt);
                             continue;
                         }
+
+                        let mut tx = match state.db.begin().await {
+                            Ok(tx) => tx,
+                            Err(err) => {error!("[LES] begin transaction failed with: {}", err); continue;},
+                        };
 
                         // Extract senor ID if it exists
                         let sensor_id = extract_sensor_uuid(&evt);

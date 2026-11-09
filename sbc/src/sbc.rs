@@ -1,24 +1,24 @@
 use anyhow::anyhow;
 use clap::Parser;
+use colored::Colorize;
 use reqwest::Client;
 use rustyline::error::ReadlineError;
-use rustyline::{Result};
 use rustyline::highlight::MatchingBracketHighlighter;
 use rustyline::validate::MatchingBracketValidator;
+use rustyline::Result;
 use rustyline::{Cmd, Editor, EventHandler, KeyCode, KeyEvent, Modifiers};
 use rustyline::{Completer, Helper, Highlighter, Hinter, Validator};
+use sbc::data_cmd::handle_data_cmd;
+use sbc::help::*;
+use sbc::ingest_cmd::handle_ingest_cmd;
+use sbc::me::init_me;
+use sbc::ollama::handle_ask_cmd;
+use sbc::role_cmd::handle_role_cmd;
+use sbc::sensor_cmd::handle_sensor_cmd;
+use sbc::user_cmd::handle_user_cmd;
 use serde_json::json;
-use colored::Colorize;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use sbc::help::*;
-use sbc::sensor_cmd::handle_sensor_cmd;
-use sbc::ingest_cmd::handle_ingest_cmd;
-use sbc::user_cmd::{handle_user_cmd};
-use sbc::role_cmd::handle_role_cmd;
-use sbc::data_cmd::handle_data_cmd;
-use sbc::ollama::handle_ask_cmd;
-use sbc::me::init_me;
 
 #[derive(Completer, Helper, Highlighter, Hinter, Validator)]
 struct InputValidator {
@@ -27,7 +27,6 @@ struct InputValidator {
     #[rustyline(Highlighter)]
     highlighter: MatchingBracketHighlighter,
 }
-
 
 async fn handle_cmd(cmd: &str, url: &str, jwt_token: &str) -> anyhow::Result<()> {
     let s = cmd.replace("\n", " ");
@@ -38,11 +37,21 @@ async fn handle_cmd(cmd: &str, url: &str, jwt_token: &str) -> anyhow::Result<()>
         println!("Error: invalid command");
     } else {
         match parts[0] {
-            "user" => { let _ = handle_user_cmd(parts, url, jwt_token).await; }
-            "role" => { let _ = handle_role_cmd(parts, url, jwt_token).await; }
-            "sensor" => { let _ = handle_sensor_cmd(parts, url, jwt_token).await; }
-            "ingest" => { let _ = handle_ingest_cmd(parts, url).await; }
-            "data" => { let _ = handle_data_cmd(parts, url).await; }
+            "user" => {
+                let _ = handle_user_cmd(parts, url, jwt_token).await;
+            }
+            "role" => {
+                let _ = handle_role_cmd(parts, url, jwt_token).await;
+            }
+            "sensor" => {
+                let _ = handle_sensor_cmd(parts, url, jwt_token).await;
+            }
+            "ingest" => {
+                let _ = handle_ingest_cmd(parts, url).await;
+            }
+            "data" => {
+                let _ = handle_data_cmd(parts, url).await;
+            }
             _ => {
                 println!("unknown command {}", parts[0]);
             }
@@ -53,7 +62,7 @@ async fn handle_cmd(cmd: &str, url: &str, jwt_token: &str) -> anyhow::Result<()>
 
 async fn read_eval_loop(url: &str, jwt_token: &str) -> Result<()> {
     print_welcome_message();
-      let h = InputValidator {
+    let h = InputValidator {
         brackets: MatchingBracketValidator::new(),
         highlighter: MatchingBracketHighlighter::new(),
     };
@@ -62,11 +71,11 @@ async fn read_eval_loop(url: &str, jwt_token: &str) -> Result<()> {
     rl.bind_sequence(
         KeyEvent(KeyCode::Char('x'), Modifiers::CTRL),
         EventHandler::Simple(Cmd::AcceptOrInsertLine {
-                accept_in_the_middle: true,
-            }),
+            accept_in_the_middle: true,
+        }),
     );
     rl.bind_sequence(
-         KeyEvent(KeyCode::Enter, Modifiers::NONE),
+        KeyEvent(KeyCode::Enter, Modifiers::NONE),
         EventHandler::Simple(Cmd::Newline),
     );
     if rl.load_history("history.txt").is_err() {
@@ -79,16 +88,18 @@ async fn read_eval_loop(url: &str, jwt_token: &str) -> Result<()> {
             Ok(line) => {
                 rl.add_history_entry(line.as_str())?;
                 if line.starts_with("ask") {
-                    let res = handle_ask_cmd(&line[4..]).await;  
+                    let res = handle_ask_cmd(&line[4..]).await;
                     match res {
-                        Ok(cmd) => { let _ = rl.add_history_entry(cmd); }
-                        Err(_) => { println!("ERROR: cannot answer question."); }
+                        Ok(cmd) => {
+                            let _ = rl.add_history_entry(cmd);
+                        }
+                        Err(_) => {
+                            println!("ERROR: cannot answer question.");
+                        }
                     }
-                }   
-                else {
+                } else {
                     let _ = handle_cmd(&line, url, jwt_token).await;
                 }
-                         
             }
             Err(ReadlineError::Interrupted) => {
                 println!("CTRL-C");
@@ -112,7 +123,7 @@ async fn process_command_file(url: &str, jwt_token: &str, file_name: &str) -> Re
     let file = File::open(file_name)?;
     let reader = BufReader::new(file);
 
-     let mut buffer = String::new();
+    let mut buffer = String::new();
     for line in reader.lines() {
         let l = line?;
         buffer.push_str(&l);
@@ -177,7 +188,6 @@ async fn connect(client: Client, url: &str, login: &str, passwd: &str) -> anyhow
     }
     Err(anyhow!("Connection failed"))
 }
-
 
 #[tokio::main]
 async fn main() -> anyhow::Result<(), reqwest::Error> {

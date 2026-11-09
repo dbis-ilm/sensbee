@@ -2,6 +2,7 @@ use crate::database::models::role::Role;
 use crate::database::{sensor_db, user_db};
 use crate::features::cache;
 use crate::state::AppState;
+use crate::utils::AppError;
 use anyhow::Result;
 use sqlx::{PgConnection, PgExecutor};
 
@@ -34,13 +35,13 @@ pub async fn delete_role(
     let role = cache::request_role(role_id, &state).await;
 
     if role.is_none() {
-        anyhow::bail!("Role with name {} not found!", role_id);
+        return Err(AppError::not_found(format!("Role with id {} not found!", role_id)).into());
     }
 
     let role = role.unwrap();
 
     if role.system && !allow_system_delete {
-        anyhow::bail!("Can't delete system roles!");
+        return Err(AppError::bad_request("Can't delete system roles!").into());
     }
 
     let mut tx = state.db.begin().await?;
@@ -112,7 +113,7 @@ pub async fn delete_role(
         }
     }
 
-    let _ = tx.commit().await;
+    tx.commit().await?;
 
     for u in affected_users {
         cache::purge_user(u, state);
@@ -147,14 +148,14 @@ pub async fn assign_role(
     let user = cache::request_user(user_id, state).await;
 
     if user.is_none() {
-        anyhow::bail!("Couldn't find user with id {}!", user_id);
+        return Err(AppError::not_found(format!("Couldn't find user with id {}!", user_id)).into());
     }
 
     // Request the role from DB by its name
     let role = cache::request_role(role_id, &state).await;
 
     if role.is_none() {
-        anyhow::bail!("Couldn't find role with name {}!", role_id);
+        return Err(AppError::not_found(format!("Couldn't find role with id {}!", role_id)).into());
     }
 
     let role = role.unwrap();
@@ -210,13 +211,13 @@ pub async fn revoke_role(
     let user = cache::request_user(user_id, state).await;
 
     if user.is_none() {
-        anyhow::bail!("Couldn't find user with id {}!", user_id);
+        return Err(AppError::not_found(format!("Couldn't find user with id {}!", user_id)).into());
     }
 
     let role = cache::request_role(role_id, &state).await;
 
     if role.is_none() {
-        anyhow::bail!("Couldn't find role with name {}!", role_id);
+        return Err(AppError::not_found(format!("Couldn't find role with id {}!", role_id)).into());
     }
 
     let role = role.unwrap();
@@ -261,7 +262,7 @@ pub async fn revoke_role(
         anyhow::bail!(err)
     }
 
-    let _ = tx.commit().await;
+    tx.commit().await?;
 
     cache::purge_user(user_id, state);
 
